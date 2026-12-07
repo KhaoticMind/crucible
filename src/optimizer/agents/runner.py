@@ -128,17 +128,22 @@ def build_agent_command(
     custom_cmd: str | None = None,
     read_only: bool = False,
     reasoning_effort: str | None = None,
+    web_search: bool = False,
 ) -> list[str]:
     """Construct the CLI command for a supported coding agent."""
     name = agent.lower()
     if name == "codex":
         sandbox_mode = "read-only" if read_only else "workspace-write"
-        cmd = [
-            "codex",
-            "exec",
-            "-c",
-            'approval_policy="never"',
-        ]
+        cmd = ["codex"]
+        if web_search:
+            cmd.append("--search")
+        cmd.extend(
+            [
+                "exec",
+                "-c",
+                'approval_policy="never"',
+            ]
+        )
         if reasoning_effort:
             cmd.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
         cmd.extend(
@@ -181,6 +186,7 @@ def run_coding_agent(
     read_only: bool = False,
     reasoning_effort: str | None = None,
     env: dict[str, str] | None = None,
+    web_search: bool = False,
 ) -> AgentInvocationResult:
     """Invoke a coding agent inside an isolated Git worktree."""
     prompt_dir.mkdir(parents=True, exist_ok=True)
@@ -195,6 +201,7 @@ def run_coding_agent(
         custom_cmd=custom_cmd,
         read_only=read_only,
         reasoning_effort=reasoning_effort,
+        web_search=web_search,
     )
 
     if dry_run:

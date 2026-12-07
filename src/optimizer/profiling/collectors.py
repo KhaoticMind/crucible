@@ -12,6 +12,7 @@ from pathlib import Path
 
 from optimizer.adapters.base import BuildArtifact
 from optimizer.adapters.llama_cpp import parse_llama_bench_json
+from optimizer.evaluation.agentic import _auto_gpu_layers
 from optimizer.hardware.schema import HardwareProfile
 from optimizer.profiling.schema import (
     KernelHotspot,
@@ -185,9 +186,9 @@ def _llama_bench_profile_cmd(
     bench_bin = artifact.binaries.get("llama-bench")
     if not bench_bin or not Path(bench_bin).exists():
         raise FileNotFoundError(f"llama-bench binary not found: {bench_bin}")
-    ngl = "0" if artifact.backend == "cpu" else "99"
+    ngl = _auto_gpu_layers(artifact.backend, model_path, hardware)
     threads = str(hardware.cpu.physical_cores or hardware.cpu.logical_cores)
-    return [
+    cmd = [
         bench_bin,
         "-m",
         str(model_path),
@@ -197,13 +198,16 @@ def _llama_bench_profile_cmd(
         str(output_tokens),
         "-r",
         "1",
-        "-ngl",
-        ngl,
         "-t",
         threads,
         "-o",
         "json",
     ]
+    if ngl is None:
+        cmd.extend(["-fitt", "512"])
+    else:
+        cmd.extend(["-ngl", str(ngl)])
+    return cmd
 
 
 def collect_profile(

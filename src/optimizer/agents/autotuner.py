@@ -189,8 +189,20 @@ def build_autotuner_prompt(
         for c in tried_configs[:15]:
             s_str = f"S(E)={c['score_s']:.4f}" if isinstance(c.get("score_s"), (int, float)) else "S(E)=n/a"
             status = "ACCEPTED" if c.get("accepted") else "REJECTED"
+            tel = c.get("runtime_telemetry") or {}
+            tel_parts: list[str] = []
+            if tel.get("vram_used_peak_mib") is not None:
+                tot = tel.get("vram_total_mib") or "?"
+                free = tel.get("vram_free_min_mib")
+                tel_parts.append(
+                    f"vram_peak={tel['vram_used_peak_mib']}/{tot}MiB"
+                    + (f"(min_free={free}MiB)" if free is not None else "")
+                )
+            if tel.get("gpu_util_mean_pct") is not None:
+                tel_parts.append(f"gpu_util={tel['gpu_util_mean_pct']}%")
+            tel_str = f" | {' '.join(tel_parts)}" if tel_parts else ""
             lines.append(
-                f"- [{status}, {s_str}] args={c['extra_args']} | {c['hypothesis'][:120]} | {c.get('decision_reason', '')}"
+                f"- [{status}, {s_str}{tel_str}] args={c['extra_args']} | {c['hypothesis'][:120]} | {c.get('decision_reason', '')}"
             )
         tried_text = "\n".join(lines)
 
@@ -216,6 +228,7 @@ def run_agentic_autotune(
     max_trials: int = 5,
     min_speedup: float | str = "auto",
     reasoning_effort: str | None = "medium",
+    web_search: bool = False,
     build_id: int | None = None,
     baseline_run_id: int | None = None,
     validate_quality: bool = True,
@@ -306,6 +319,7 @@ def run_agentic_autotune(
                     read_only=True,
                     reasoning_effort=reasoning_effort,
                     env=build_agent_env(hardware),
+                    web_search=web_search,
                 )
                 if res.returncode != 0:
                     raise RuntimeError(f"Autotuner agent exited with code {res.returncode}")
@@ -425,15 +439,24 @@ def run_agentic_autotune(
             decision_reason=reason,
         )
 
+        rt_tel = bench.get("runtime_telemetry") or {}
+        tel_log = ""
+        if rt_tel.get("vram_used_peak_mib") is not None:
+            tel_log = (
+                f" [vram_peak={rt_tel['vram_used_peak_mib']}/{rt_tel.get('vram_total_mib', '?')}MiB, "
+                f"min_free={rt_tel.get('vram_free_min_mib', '?')}MiB, "
+                f"gpu_util={rt_tel.get('gpu_util_mean_pct', '?')}%]"
+            )
+
         if comp.accepted:
             summary.accepted += 1
             if comp.score_s > summary.best_score_s:
                 summary.best_score_s = comp.score_s
                 summary.best_extra_args = list(proposal.extra_args)
                 summary.best_config_id = cfg_id
-            log_fn(f"[autotune] Trial {trial} ACCEPTED (S(E)={comp.score_s:.4f}) args={proposal.extra_args}")
+            log_fn(f"[autotune] Trial {trial} ACCEPTED (S(E)={comp.score_s:.4f}){tel_log} args={proposal.extra_args}")
         else:
             summary.rejected += 1
-            log_fn(f"[autotune] Trial {trial} REJECTED (S(E)={comp.score_s:.4f}): {reason}")
+            log_fn(f"[autotune] Trial {trial} REJECTED (S(E)={comp.score_s:.4f}){tel_log}: {reason}")
 
     return summary

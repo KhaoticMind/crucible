@@ -11,7 +11,8 @@ Proponha **uma única hipótese nova, concreta, implementável e testável** de 
 2. **Baseie-se em TODAS as evidências disponíveis** (hardware CPU/SO/GPU/PCIe, baselines de todas as suítes em `all_suite_baselines` — incluindo `cache_hit_ratio` e `ttft` no modo agêntico —, hotspots de profiling em `top_kernels`/`memcpy_ops`/`cuda_api_ops`, e flags já ativas em `active_tuned_runtime_args`).
 3. **Respeite `stalled_scopes_cooldown`:** se o campo `stalled_scopes_cooldown` aparecer nas evidências abaixo, **evite propor alterações nesses escopos nesta rodada** e investigue outros subsistemas da engine (por exemplo: `tools/server/`, gerenciamento de KV/memória recorrente em `src/`, CPU/SO, agendamento ou outro grupo de kernels).
 4. **Priorize mudanças autocontidas e seguras** que possam ser implementadas de forma limpa em um único experimento (indicando arquivos/funções exatos e eventuais guardas necessários para CUDA Graphs ou tipos de tensor).
-5. Responda **EXCLUSIVAMENTE** com um bloco JSON válido no formato abaixo (sem texto extra fora do JSON).
+5. **Pesquisa externa (se disponível):** se a ferramenta de busca na web estiver habilitada, você pode consultar literatura técnica, PRs recentes da engine e estratégias de engines concorrentes para embasar sua hipótese.
+6. Responda **EXCLUSIVAMENTE** com um bloco JSON válido no formato abaixo (sem texto extra fora do JSON).
 
 ## Hardware Alvo (Medido Localmente)
 ```json

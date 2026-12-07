@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from optimizer.agents.autotuner import parse_runtime_config_json
+from optimizer.hardware.telemetry import TelemetrySnapshot, summarize_telemetry_samples
 from optimizer.profiling.collectors import parse_nsys_csv_reports
 from optimizer.search.strategies import detect_stalled_scopes
 from optimizer.storage.db import ExperimentStore
@@ -80,6 +81,36 @@ class TestAutotuneAndContext(unittest.TestCase):
             self.assertIsNotNone(best)
             assert best is not None
             self.assertEqual(best["extra_args"], ["-fa", "on", "--cache-ram", "2048"])
+
+    def test_summarize_telemetry_samples(self) -> None:
+        samples = [
+            TelemetrySnapshot(
+                timestamp="t1",
+                cpu_load_1m=2.0,
+                gpu_temp_c=60.0,
+                gpu_power_w=35.0,
+                gpu_vram_used_mib=2500,
+                gpu_vram_free_mib=3644,
+                gpu_vram_total_mib=6144,
+                gpu_util_pct=40.0,
+            ),
+            TelemetrySnapshot(
+                timestamp="t2",
+                cpu_load_1m=4.5,
+                gpu_temp_c=68.0,
+                gpu_power_w=55.0,
+                gpu_vram_used_mib=5200,
+                gpu_vram_free_mib=944,
+                gpu_vram_total_mib=6144,
+                gpu_util_pct=80.0,
+            ),
+        ]
+        s = summarize_telemetry_samples(samples)
+        self.assertEqual(s["samples"], 2)
+        self.assertEqual(s["vram_used_peak_mib"], 5200)
+        self.assertEqual(s["vram_free_min_mib"], 944)
+        self.assertEqual(s["gpu_util_mean_pct"], 60.0)
+        self.assertEqual(s["gpu_temp_max_c"], 68.0)
 
 
 if __name__ == "__main__":

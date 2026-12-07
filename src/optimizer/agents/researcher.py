@@ -198,6 +198,7 @@ def propose_hypothesis_with_agent(
     template_path: Path | None = None,
     timeout: float = 600.0,
     reasoning_effort: str | None = None,
+    web_search: bool = False,
 ) -> ProposedHypothesis:
     """Invoke a coding agent in researcher mode to propose a new structured hypothesis."""
     prompt = build_researcher_prompt(
@@ -220,6 +221,7 @@ def propose_hypothesis_with_agent(
         read_only=True,
         reasoning_effort=reasoning_effort,
         env=build_agent_env(hardware),
+        web_search=web_search,
     )
     if res.returncode != 0:
         raise RuntimeError(

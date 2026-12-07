@@ -96,9 +96,10 @@ class BeamSearchSelector:
         store: ExperimentStore,
         engine_name: str,
         hardware_fingerprint: str,
+        model_name: str | None = None,
     ) -> CandidateSelection:
         """Pick the next parent node from the elite beam (+ baseline root) using UCB1."""
-        all_exps = store.list_experiments(limit=500, engine_name=engine_name)
+        all_exps = store.list_experiments(limit=500, engine_name=engine_name, model_name=model_name)
         elite = self.elite_population(all_exps, hardware_fingerprint)
         if not elite:
             return CandidateSelection(
@@ -191,9 +192,10 @@ def select_crossover_pair(
     store: ExperimentStore,
     engine_name: str,
     hardware_fingerprint: str,
+    model_name: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """Find two independent accepted experiments suitable for patch combination."""
-    all_exps = store.list_experiments(limit=500, engine_name=engine_name)
+    all_exps = store.list_experiments(limit=500, engine_name=engine_name, model_name=model_name)
     hw_exps = [e for e in all_exps if e.get("hardware_fingerprint") == hardware_fingerprint]
     exp_map = {e["id"]: e for e in hw_exps}
 

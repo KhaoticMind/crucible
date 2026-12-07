@@ -465,6 +465,7 @@ def cmd_optimize(args: argparse.Namespace, paths: WorkspacePaths) -> int:
         allow_stepping_stones=args.allow_stepping_stones,
         enable_crossover=not args.no_crossover,
         retune_on_accept=args.retune_on_accept,
+        web_search=args.web_search,
         keep_rejected_worktrees=args.keep_rejected,
     )
     summary = run_optimization_loop(
@@ -743,6 +744,7 @@ def cmd_autotune(args: argparse.Namespace, paths: WorkspacePaths) -> int:
         max_trials=args.max_trials,
         min_speedup=args.min_speedup,
         reasoning_effort=args.reasoning_effort,
+        web_search=args.web_search,
         build_id=int(build_row["id"]),
         baseline_run_id=args.baseline_run,
         validate_quality=not args.skip_quality,
@@ -935,6 +937,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Run N agentic runtime autotune trials whenever a code experiment is accepted (default: 0).",
     )
+    p_opt.add_argument(
+        "--web-search",
+        action="store_true",
+        help="Enable live web search for Researcher and Autotuner agents (e.g. `codex --search`).",
+    )
     p_opt.add_argument("--repetitions", type=int, default=None, help="Override repetitions per workload.")
     p_opt.add_argument("--warmup", type=int, default=None, help="Override warmup runs.")
     p_opt.add_argument("--cmake-arg", action="append", default=[], help="Extra CMake flag (repeatable).")
@@ -1004,6 +1011,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("--warmup", type=int, default=None, help="Override warmup runs.")
     p_tune.add_argument("--timeout", type=float, default=600.0, help="Agent timeout in seconds.")
     p_tune.add_argument("--skip-quality", action="store_true", help="Skip quality suite check on runtime trials.")
+    p_tune.add_argument(
+        "--web-search",
+        action="store_true",
+        help="Enable live web search for the Autotuner agent (e.g. `codex --search`).",
+    )
 
     return parser
 

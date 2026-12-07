@@ -172,6 +172,7 @@ class TestPhase3(unittest.TestCase):
                     exp_id,
                     status=status,
                     score_s=score,
+                    baseline_run_id=kwargs.get("baseline_run_id"),
                     correctness_passed=True,
                     decision_reason=f"{status} at S(E)={score}",
                 )

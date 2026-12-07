@@ -677,20 +677,31 @@ class ExperimentStore:
         limit: int = 20,
         engine_name: str | None = None,
         status: str | None = None,
+        model_name: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
         if engine_name:
-            clauses.append("engine_name = ?")
+            clauses.append("e.engine_name = ?")
             params.append(engine_name)
         if status:
-            clauses.append("status = ?")
+            clauses.append("e.status = ?")
             params.append(status)
+        if model_name:
+            clauses.append("br.model_name = ?")
+            params.append(model_name)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM experiments {where} ORDER BY created_at DESC LIMIT ?",
+                f"""
+                SELECT e.*
+                FROM experiments e
+                LEFT JOIN benchmark_runs br ON br.id = COALESCE(e.baseline_run_id, e.run_id)
+                {where}
+                ORDER BY e.created_at DESC
+                LIMIT ?
+                """,
                 params,
             ).fetchall()
             return [self._hydrate_experiment(r) for r in rows]
@@ -873,7 +884,13 @@ class ExperimentStore:
         params.append(limit)
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM runtime_configs WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?",
+                f"""
+                SELECT rc.*, br.summary_json AS run_summary_json
+                FROM runtime_configs rc
+                LEFT JOIN benchmark_runs br ON br.id = rc.run_id
+                WHERE {' AND '.join('rc.' + c for c in clauses)}
+                ORDER BY rc.id DESC LIMIT ?
+                """,
                 params,
             ).fetchall()
             out: list[dict[str, Any]] = []
@@ -883,6 +900,9 @@ class ExperimentStore:
                 item["accepted"] = bool(item["accepted"])
                 if item["quality_passed"] is not None:
                     item["quality_passed"] = bool(item["quality_passed"])
+                run_sum_raw = item.pop("run_summary_json", None)
+                run_sum = json.loads(run_sum_raw) if run_sum_raw else {}
+                item["runtime_telemetry"] = run_sum.get("runtime_telemetry") or {}
                 out.append(item)
             return out
 

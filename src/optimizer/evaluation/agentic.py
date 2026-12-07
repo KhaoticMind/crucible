@@ -15,7 +15,7 @@ from optimizer.adapters.base import BuildArtifact
 from optimizer.config import load_structured_file
 from optimizer.evaluation.stats import summarize
 from optimizer.hardware.schema import HardwareProfile
-from optimizer.hardware.telemetry import capture_telemetry
+from optimizer.hardware.telemetry import TelemetryMonitor, capture_telemetry
 from optimizer.storage.db import ExperimentStore
 
 
@@ -347,58 +347,59 @@ def run_agentic_suite(
     workload_summaries: list[dict[str, Any]] = []
 
     try:
-        with ManagedLlamaServer(
-            server_bin=Path(server_bin),
-            model_path=model_path,
-            n_gpu_layers=n_gpu_layers,
-            threads=threads,
-            ctx_size=suite.ctx_size,
-            cache_reuse=suite.cache_reuse,
-            extra_server_args=extra_server_args,
-        ) as server:
-            for idx, sc in enumerate(suite.scenarios):
-                if idx > 0 and suite.cooldown_seconds > 0:
-                    time.sleep(suite.cooldown_seconds)
+        with TelemetryMonitor(interval_s=0.5) as monitor:
+            with ManagedLlamaServer(
+                server_bin=Path(server_bin),
+                model_path=model_path,
+                n_gpu_layers=n_gpu_layers,
+                threads=threads,
+                ctx_size=suite.ctx_size,
+                cache_reuse=suite.cache_reuse,
+                extra_server_args=extra_server_args,
+            ) as server:
+                for idx, sc in enumerate(suite.scenarios):
+                    if idx > 0 and suite.cooldown_seconds > 0:
+                        time.sleep(suite.cooldown_seconds)
 
-                for _ in range(suite.warmup_runs):
-                    execute_scenario_once(server, sc)
+                    for _ in range(suite.warmup_runs):
+                        execute_scenario_once(server, sc)
 
-                samples: list[dict[str, Any]] = []
-                for _ in range(suite.repetitions):
-                    samples.append(execute_scenario_once(server, sc))
+                    samples: list[dict[str, Any]] = []
+                    for _ in range(suite.repetitions):
+                        samples.append(execute_scenario_once(server, sc))
 
-                pp_stats = summarize([s["prefill_tps"] for s in samples])
-                tg_stats = summarize([s["decode_tps"] for s in samples])
-                tot_stats = summarize([s["total_time_s"] for s in samples])
-                cache_mean = round(sum(s["cache_hit_ratio"] for s in samples) / len(samples), 4)
-                ttft_cold = round(sum(s["ttft_cold_ms"] for s in samples) / len(samples), 2)
-                ttft_warm = round(sum(s["ttft_warm_ms"] for s in samples) / len(samples), 2)
+                    pp_stats = summarize([s["prefill_tps"] for s in samples])
+                    tg_stats = summarize([s["decode_tps"] for s in samples])
+                    tot_stats = summarize([s["total_time_s"] for s in samples])
+                    cache_mean = round(sum(s["cache_hit_ratio"] for s in samples) / len(samples), 4)
+                    ttft_cold = round(sum(s["ttft_cold_ms"] for s in samples) / len(samples), 2)
+                    ttft_warm = round(sum(s["ttft_warm_ms"] for s in samples) / len(samples), 2)
 
-                store.save_workload_result(
-                    run_id=run_id,
-                    workload_name=sc.name,
-                    weight=sc.weight,
-                    prompt_tokens=samples[0]["prompt_tokens_total"],
-                    output_tokens=samples[0]["output_tokens_total"],
-                    prefill_tps_mean=pp_stats.mean,
-                    prefill_tps_stdev=pp_stats.stdev,
-                    decode_tps_mean=tg_stats.mean,
-                    decode_tps_stdev=tg_stats.stdev,
-                    total_time_s_mean=tot_stats.mean,
-                    raw_samples=samples,
-                )
-                workload_summaries.append(
-                    {
-                        "workload": sc.name,
-                        "weight": sc.weight,
-                        "prefill_tps": pp_stats.to_dict(),
-                        "decode_tps": tg_stats.to_dict(),
-                        "total_time_s": tot_stats.to_dict(),
-                        "cache_hit_ratio": cache_mean,
-                        "ttft_cold_ms": ttft_cold,
-                        "ttft_warm_ms": ttft_warm,
-                    }
-                )
+                    store.save_workload_result(
+                        run_id=run_id,
+                        workload_name=sc.name,
+                        weight=sc.weight,
+                        prompt_tokens=samples[0]["prompt_tokens_total"],
+                        output_tokens=samples[0]["output_tokens_total"],
+                        prefill_tps_mean=pp_stats.mean,
+                        prefill_tps_stdev=pp_stats.stdev,
+                        decode_tps_mean=tg_stats.mean,
+                        decode_tps_stdev=tg_stats.stdev,
+                        total_time_s_mean=tot_stats.mean,
+                        raw_samples=samples,
+                    )
+                    workload_summaries.append(
+                        {
+                            "workload": sc.name,
+                            "weight": sc.weight,
+                            "prefill_tps": pp_stats.to_dict(),
+                            "decode_tps": tg_stats.to_dict(),
+                            "total_time_s": tot_stats.to_dict(),
+                            "cache_hit_ratio": cache_mean,
+                            "ttft_cold_ms": ttft_cold,
+                            "ttft_warm_ms": ttft_warm,
+                        }
+                    )
 
         total_w = sum(w["weight"] for w in workload_summaries) or 1.0
         weighted_decode = sum(w["decode_tps"]["mean"] * w["weight"] for w in workload_summaries) / total_w
@@ -414,6 +415,7 @@ def run_agentic_suite(
             "weighted_prefill_tps": round(weighted_prefill, 2),
             "weighted_total_time_s": round(weighted_time, 4),
             "weighted_cache_hit_ratio": round(weighted_cache, 4),
+            "runtime_telemetry": monitor.summary,
             "workloads": workload_summaries,
         }
         store.finish_benchmark_run(

@@ -50,6 +50,7 @@ class OptimizationBudget:
     allow_stepping_stones: bool = False
     enable_crossover: bool = True
     retune_on_accept: int = 0
+    web_search: bool = False
     keep_rejected_worktrees: bool = False
 
 
@@ -76,9 +77,12 @@ def select_best_parent(
     store: ExperimentStore,
     engine_name: str,
     hardware_fingerprint: str,
+    model_name: str | None = None,
 ) -> dict[str, Any] | None:
-    """Select the highest-scoring accepted experiment for this (engine, hardware)."""
-    accepted = store.list_experiments(limit=200, engine_name=engine_name, status="accepted")
+    """Select the highest-scoring accepted experiment for this (engine, hardware, model)."""
+    accepted = store.list_experiments(
+        limit=200, engine_name=engine_name, status="accepted", model_name=model_name
+    )
     matching = [
         e
         for e in accepted
@@ -155,7 +159,9 @@ def run_optimization_loop(
     max_seconds = budget.max_hours * 3600.0
     consecutive_failures = 0
 
-    best_parent = select_best_parent(store, engine_name, hardware.fingerprint())
+    best_parent = select_best_parent(
+        store, engine_name, hardware.fingerprint(), model_name=model_path.name
+    )
     summary = OptimizationSummary(
         engine_name=engine_name,
         hardware_fingerprint=hardware.fingerprint(),
@@ -190,7 +196,9 @@ def run_optimization_loop(
 
         # Phase 5: Try automatic crossover when two independent accepted branches exist
         crossover_pair = (
-            select_crossover_pair(store, engine_name, hardware.fingerprint())
+            select_crossover_pair(
+                store, engine_name, hardware.fingerprint(), model_name=model_path.name
+            )
             if budget.enable_crossover and budget.search_strategy == "beam"
             else None
         )
@@ -261,18 +269,24 @@ def run_optimization_loop(
 
         # Parent selection: beam search (Phase 5) or greedy (Phase 3)
         if budget.search_strategy == "beam":
-            sel = beam_selector.select_parent(store, engine_name, hardware.fingerprint())
+            sel = beam_selector.select_parent(
+                store, engine_name, hardware.fingerprint(), model_name=model_path.name
+            )
             parent_id = sel.parent_id
             parent = store.get_experiment(parent_id) if parent_id else None
             parent_score = sel.parent_score_s
             strategy_note = sel.strategy_note
         else:
-            parent = select_best_parent(store, engine_name, hardware.fingerprint())
+            parent = select_best_parent(
+                store, engine_name, hardware.fingerprint(), model_name=model_path.name
+            )
             parent_id = parent["id"] if parent else None
             parent_score = float(parent["score_s"]) if parent else 1.0
             strategy_note = f"greedy: parent={parent_id or 'baseline'}"
 
-        history = store.list_experiments(limit=30, engine_name=engine_name)
+        history = store.list_experiments(
+            limit=30, engine_name=engine_name, model_name=model_path.name
+        )
         recommended_category, _bandit_stats = bandit.select_category(history, hardware.fingerprint())
         stalled_scopes = detect_stalled_scopes(history, hardware.fingerprint(), consecutive_rejections=2)
         all_baselines = store.get_latest_baselines_all_suites(
@@ -336,6 +350,7 @@ def run_optimization_loop(
                     template_path=paths.prompts_dir / "researcher.md",
                     timeout=min(budget.agent_timeout_s, 600.0),
                     reasoning_effort=budget.reasoning_effort,
+                    web_search=budget.web_search,
                 )
         except Exception as exc:
             consecutive_failures += 1
@@ -559,6 +574,7 @@ def run_optimization_loop(
                             max_trials=budget.retune_on_accept,
                             min_speedup=budget.min_speedup,
                             reasoning_effort=budget.reasoning_effort,
+                            web_search=budget.web_search,
                             build_id=int(build_row["id"]),
                             baseline_run_id=int(baseline_run["id"]),
                             log_fn=log_fn,

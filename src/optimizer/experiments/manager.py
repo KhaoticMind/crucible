@@ -12,6 +12,7 @@ from optimizer.evaluation import (
     run_agentic_suite,
     run_baseline_suite,
 )
+from optimizer.evaluation.agentic import _auto_gpu_layers
 from optimizer.hardware.schema import HardwareProfile
 from optimizer.sandbox import (
     apply_patch,
@@ -175,7 +176,7 @@ def evaluate_experiment(
         base_cli = (baseline_run.get("binaries") or {}).get("llama-cli")
         cand_cli = artifact.binaries.get("llama-cli")
         if base_cli and cand_cli and Path(base_cli).exists() and Path(cand_cli).exists():
-            n_gpu_layers = 0 if artifact.backend == "cpu" else 99
+            n_gpu_layers = _auto_gpu_layers(artifact.backend, model_path, hardware)
             correctness = validate_llama_cli_equivalence(
                 baseline_cli_bin=Path(base_cli),
                 candidate_cli_bin=Path(cand_cli),

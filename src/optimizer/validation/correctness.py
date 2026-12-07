@@ -64,10 +64,11 @@ def _run_greedy_generation(
     model_path: Path,
     prompt: str,
     n_predict: int = 32,
-    n_gpu_layers: int = 99,
-    timeout: float = 120.0,
+    n_gpu_layers: int | None = 99,
+    timeout: float = 180.0,
 ) -> str:
     """Run deterministic greedy decoding with llama-cli."""
+    ngl_args = ["-ngl", str(n_gpu_layers)] if n_gpu_layers is not None else []
     cmd = [
         str(llama_cli_bin),
         "-m",
@@ -82,8 +83,7 @@ def _run_greedy_generation(
         "1",
         "--seed",
         "42",
-        "-ngl",
-        str(n_gpu_layers),
+        *ngl_args,
         "--single-turn",
         "--simple-io",
         "--no-display-prompt",
@@ -113,8 +113,7 @@ def _run_greedy_generation(
             "1",
             "--seed",
             "42",
-            "-ngl",
-            str(n_gpu_layers),
+            *ngl_args,
             "-no-cnv",
             "--no-display-prompt",
         ]
@@ -206,7 +205,7 @@ def validate_llama_cli_equivalence(
     optimization_class: str = "A_equivalent",
     prompts: list[str] | None = None,
     n_predict: int = 32,
-    n_gpu_layers: int = 99,
+    n_gpu_layers: int | None = 99,
 ) -> CorrectnessResult:
     """Run deterministic greedy decoding on baseline vs candidate binaries."""
     test_prompts = prompts or DEFAULT_VALIDATION_PROMPTS

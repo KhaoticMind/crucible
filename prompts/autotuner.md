@@ -13,11 +13,9 @@ Analise:
 ## Regras
 1. Proponha **um único conjunto novo de flags (`extra_args`)** válidas para `{binary_name}` que tenham potencial real de melhorar o desempenho preservando a qualidade do modelo.
 2. **NÃO** passe flags que mudem porta, host, modelo (`-m`, `--host`, `--port`) ou reduzam o número de tokens gerados.
-3. Explore **todas** as famílias de flags relevantes presentes no `--help` para o modelo e hardware atuais:
-   - **Offload MoE / VRAM (`model_size_gib > vram_gib`):** `--n-cpu-moe`, `--cpu-moe`, `--fit-target`, `--override-tensor` (`-ot`), `--flash-attn on`, quantização de KV cache (`-ctk q8_0 -ctv q8_0`) para liberar VRAM para mais experts/camadas.
-   - **Speculative decoding sem draft model (excelente para uso agêntico/coding):** `--spec-type ngram-simple` / `ngram-cache` / `ngram-mod`, `--draft-max`, `--draft-min`, `--draft-p-min`.
-   - **Cache de prefixo / estado recorrente / servidor:** `--cache-ram`, `--ctx-checkpoints`, `--checkpoint-min-step`, `--slot-prompt-similarity`, `--swa-full`.
-   - **CPU / Batch / Memória:** `--threads` (`-t`), `--threads-batch` (`-tb`), `--batch-size` (`-b`), `--ubatch-size` (`-ub`), `--no-mmap`, `--mlock`, `--poll`.
+3. **Equilibre exploração e refinamento (regra genérica):**
+   - Antes de refinar repetidamente um único parâmetro numérico já testado, inspecione o `--help` e o código-fonte para explorar **famílias diferentes de opções que ainda tenham 0 tentativas** (por exemplo: alocação/offload heterogêneo CPU/GPU, cache dinâmico de pesos/experts, cache de prefixo/estado, quantização de KV cache, decodificação especulativa, paralelismo/batch/memória do SO).
+   - Se a ferramenta de busca na web estiver disponível, pesquise documentação recente, PRs e benchmarks da engine e da arquitetura do modelo para descobrir opções eficazes que você não conheça de memória.
 4. Responda **EXCLUSIVAMENTE** com um bloco JSON válido no formato abaixo.
 
 ## Hardware Alvo
