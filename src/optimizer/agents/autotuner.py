@@ -18,6 +18,7 @@ from optimizer.evaluation import (
     run_agentic_suite,
     run_baseline_suite,
 )
+from optimizer.evaluation.agentic import _estimate_model_size_gib
 from optimizer.hardware.schema import HardwareProfile
 from optimizer.storage import ExperimentStore
 from optimizer.validation import validate_quality_suite
@@ -53,8 +54,34 @@ class AutotuneSummary:
         return asdict(self)
 
 
-def capture_binary_help(binary_path: Path, max_chars: int = 6000) -> str:
-    """Capture `--help` output from an engine binary for the autotuner agent."""
+_HELP_KEYWORDS = (
+    "moe",
+    "fit",
+    "override-tensor",
+    "flash",
+    "cache",
+    "checkpoint",
+    "slot",
+    "spec",
+    "draft",
+    "ngram",
+    "lookup",
+    "batch",
+    "ubatch",
+    "thread",
+    "mmap",
+    "mlock",
+    "numa",
+    "kv",
+    "swa",
+    "defrag",
+    "poll",
+    "n-gpu-layers",
+)
+
+
+def capture_binary_help(binary_path: Path, max_chars: int = 12000) -> str:
+    """Capture performance-relevant `--help` sections from an engine binary."""
     if not binary_path.exists():
         return "(binary --help unavailable)"
     try:
@@ -66,7 +93,23 @@ def capture_binary_help(binary_path: Path, max_chars: int = 6000) -> str:
             check=False,
         )
         text = (proc.stdout or proc.stderr or "").strip()
-        return text[:max_chars]
+        if len(text) <= max_chars:
+            return text
+        lines = text.splitlines()
+        kept: list[str] = []
+        keep_next = 0
+        for line in lines:
+            low = line.lower()
+            if any(kw in low for kw in _HELP_KEYWORDS):
+                kept.append(line)
+                keep_next = 2
+            elif keep_next > 0 and line.startswith(" "):
+                kept.append(line)
+                keep_next -= 1
+            else:
+                keep_next = 0
+        filtered = "\n".join(kept).strip()
+        return (filtered or text)[:max_chars]
     except (OSError, subprocess.TimeoutExpired):
         return "(binary --help unavailable)"
 
@@ -224,19 +267,29 @@ def run_agentic_autotune(
 
     for trial in range(1, max_trials + 1):
         tried = store.list_runtime_configs(
-            artifact.engine_name, hardware.fingerprint(), suite_name=suite.name, limit=20
+            artifact.engine_name,
+            hardware.fingerprint(),
+            suite_name=suite.name,
+            model_name=model_path.name,
+            limit=20,
         )
         log_fn(f"\n[autotune] Trial {trial}/{max_trials} (best_S={summary.best_score_s:.4f})")
 
+        enriched_baseline = {
+            **baseline_run["summary"],
+            "model_name": model_path.name,
+            "model_size_gib": round(_estimate_model_size_gib(model_path), 2),
+        }
+
         try:
             if proposer_fn is not None:
-                proposal = proposer_fn(trial=trial, tried=tried, baseline_summary=baseline_run["summary"])
+                proposal = proposer_fn(trial=trial, tried=tried, baseline_summary=enriched_baseline)
             else:
                 prompt = build_autotuner_prompt(
                     engine_name=artifact.engine_name,
                     binary_name=binary_name,
                     hardware=hardware,
-                    baseline_summary=baseline_run["summary"],
+                    baseline_summary=enriched_baseline,
                     tried_configs=tried,
                     help_excerpt=help_excerpt,
                     template_path=paths.prompts_dir / "autotuner.md",

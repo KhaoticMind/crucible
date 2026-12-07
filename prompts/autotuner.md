@@ -13,7 +13,11 @@ Analise:
 ## Regras
 1. Proponha **um único conjunto novo de flags (`extra_args`)** válidas para `{binary_name}` que tenham potencial real de melhorar o desempenho preservando a qualidade do modelo.
 2. **NÃO** passe flags que mudem porta, host, modelo (`-m`, `--host`, `--port`) ou reduzam o número de tokens gerados.
-3. Prefira flags que resolvam gargalos medidos (ex.: Flash Attention `-fa on`, quantização segura de KV cache, tamanho de batch/ubatch `-b`/`-ub`, checkpointing/cache de prefixo para modelos híbridos/agênticos como `--ctx-checkpoints` / `--cache-ram` / `--slot-prompt-similarity`, `--mlock` / `--no-mmap`, threads `-t`).
+3. Explore **todas** as famílias de flags relevantes presentes no `--help` para o modelo e hardware atuais:
+   - **Offload MoE / VRAM (`model_size_gib > vram_gib`):** `--n-cpu-moe`, `--cpu-moe`, `--fit-target`, `--override-tensor` (`-ot`), `--flash-attn on`, quantização de KV cache (`-ctk q8_0 -ctv q8_0`) para liberar VRAM para mais experts/camadas.
+   - **Speculative decoding sem draft model (excelente para uso agêntico/coding):** `--spec-type ngram-simple` / `ngram-cache` / `ngram-mod`, `--draft-max`, `--draft-min`, `--draft-p-min`.
+   - **Cache de prefixo / estado recorrente / servidor:** `--cache-ram`, `--ctx-checkpoints`, `--checkpoint-min-step`, `--slot-prompt-similarity`, `--swa-full`.
+   - **CPU / Batch / Memória:** `--threads` (`-t`), `--threads-batch` (`-tb`), `--batch-size` (`-b`), `--ubatch-size` (`-ub`), `--no-mmap`, `--mlock`, `--poll`.
 4. Responda **EXCLUSIVAMENTE** com um bloco JSON válido no formato abaixo.
 
 ## Hardware Alvo

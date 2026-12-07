@@ -859,6 +859,7 @@ class ExperimentStore:
         engine_name: str,
         hardware_fingerprint: str,
         suite_name: str | None = None,
+        model_name: str | None = None,
         limit: int = 30,
     ) -> list[dict[str, Any]]:
         clauses = ["engine_name = ?", "hardware_fingerprint = ?"]
@@ -866,6 +867,9 @@ class ExperimentStore:
         if suite_name:
             clauses.append("suite_name = ?")
             params.append(suite_name)
+        if model_name:
+            clauses.append("model_name = ?")
+            params.append(model_name)
         params.append(limit)
         with self._connect() as conn:
             rows = conn.execute(

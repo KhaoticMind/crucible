@@ -80,6 +80,27 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def _estimate_model_size_gib(model_path: Path) -> float:
+    """Estimate total model size in GiB, accounting for split GGUF files (-00001-of-NNNNN)."""
+    name = model_path.name
+    if "-00001-of-" in name:
+        prefix = name.split("-00001-of-")[0]
+        total = sum(p.stat().st_size for p in model_path.parent.glob(f"{prefix}-*-of-*.gguf") if p.is_file())
+        if total > 0:
+            return total / (1024.0**3)
+    return model_path.stat().st_size / (1024.0**3) if model_path.exists() else 0.0
+
+
+def _auto_gpu_layers(backend: str, model_path: Path, hardware: HardwareProfile) -> int | None:
+    """Return 0 for CPU, 99 if model fits comfortably in VRAM, or None to let llama-server --fit auto-offload."""
+    if backend == "cpu":
+        return 0
+    primary = hardware.primary_gpu()
+    if primary and primary.vram_gib and _estimate_model_size_gib(model_path) > (primary.vram_gib * 0.85):
+        return None  # Let llama-server --fit on auto-fit MoE / large models into VRAM + RAM
+    return 99
+
+
 class ManagedLlamaServer:
     """Context manager running an isolated localhost llama-server process."""
 
@@ -87,12 +108,12 @@ class ManagedLlamaServer:
         self,
         server_bin: Path,
         model_path: Path,
-        n_gpu_layers: int = 99,
+        n_gpu_layers: int | None = 99,
         threads: int = 8,
         ctx_size: int = 8192,
         cache_reuse: int = 256,
         extra_server_args: list[str] | None = None,
-        startup_timeout_s: float = 120.0,
+        startup_timeout_s: float = 180.0,
     ) -> None:
         self.server_bin = Path(server_bin)
         self.model_path = Path(model_path)
@@ -117,8 +138,6 @@ class ManagedLlamaServer:
             "127.0.0.1",
             "--port",
             str(self.port),
-            "-ngl",
-            str(self.n_gpu_layers),
             "-t",
             str(self.threads),
             "-c",
@@ -127,6 +146,8 @@ class ManagedLlamaServer:
             "1",
             "--no-webui",
         ]
+        if self.n_gpu_layers is not None:
+            cmd.extend(["-ngl", str(self.n_gpu_layers)])
         if self.cache_reuse > 0:
             cmd.extend(["--cache-reuse", str(self.cache_reuse)])
         if self.extra_server_args:
@@ -321,7 +342,7 @@ def run_agentic_suite(
         telemetry_before=telemetry_before,
     )
 
-    n_gpu_layers = 0 if artifact.backend == "cpu" else 99
+    n_gpu_layers = _auto_gpu_layers(artifact.backend, model_path, hardware)
     threads = hardware.cpu.physical_cores or hardware.cpu.logical_cores
     workload_summaries: list[dict[str, Any]] = []
 

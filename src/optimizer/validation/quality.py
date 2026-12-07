@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from optimizer.adapters.base import BuildArtifact
-from optimizer.evaluation.agentic import ManagedLlamaServer
+from optimizer.evaluation.agentic import ManagedLlamaServer, _auto_gpu_layers
 from optimizer.hardware.schema import HardwareProfile
 
 
@@ -256,7 +256,7 @@ def validate_quality_suite(
         raise FileNotFoundError(f"llama-server binary not found: {server_bin}")
 
     test_cases = cases or DEFAULT_QUALITY_CASES
-    n_gpu_layers = 0 if artifact.backend == "cpu" else 99
+    n_gpu_layers = _auto_gpu_layers(artifact.backend, model_path, hardware)
     threads = hardware.cpu.physical_cores or hardware.cpu.logical_cores
 
     details: list[dict[str, Any]] = []
