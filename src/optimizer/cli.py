@@ -12,9 +12,12 @@ from optimizer.agents import build_implementer_prompt, run_agentic_autotune, run
 from optimizer.config import WorkloadSuite, WorkspacePaths
 from optimizer.evaluation import (
     AgenticSuite,
+    OpenAISessionSuite,
     is_agentic_config,
+    is_openai_session_config,
     run_agentic_suite,
     run_baseline_suite,
+    run_openai_session_suite,
 )
 from optimizer.experiments import (
     cleanup_experiment_worktree,
@@ -37,10 +40,16 @@ def _parse_min_speedup(raw: str) -> float | str:
     return float(raw)
 
 
-def _load_suite(config_path: str | Path, repetitions: int | None, warmup: int | None) -> WorkloadSuite | AgenticSuite:
-    suite: WorkloadSuite | AgenticSuite = (
-        AgenticSuite.from_file(config_path) if is_agentic_config(config_path) else WorkloadSuite.from_file(config_path)
-    )
+def _load_suite(
+    config_path: str | Path, repetitions: int | None, warmup: int | None
+) -> WorkloadSuite | AgenticSuite | OpenAISessionSuite:
+    suite: WorkloadSuite | AgenticSuite | OpenAISessionSuite
+    if is_openai_session_config(config_path):
+        suite = OpenAISessionSuite.from_file(config_path)
+    elif is_agentic_config(config_path):
+        suite = AgenticSuite.from_file(config_path)
+    else:
+        suite = WorkloadSuite.from_file(config_path)
     if repetitions is not None:
         suite.repetitions = repetitions
     if warmup is not None:
@@ -235,12 +244,25 @@ def cmd_baseline(args: argparse.Namespace, paths: WorkspacePaths) -> int:
             binaries=dict(build_row["binaries"]),
         )
 
+    mode_label = (
+        "openai_session"
+        if isinstance(suite, OpenAISessionSuite)
+        else ("agentic" if isinstance(suite, AgenticSuite) else "bench")
+    )
     print(
         f"Running baseline suite '{suite.name}' on '{args.engine}' "
-        f"(model={model_path.name}, reps={suite.repetitions}, "
-        f"mode={'agentic' if isinstance(suite, AgenticSuite) else 'llama-bench'})..."
+        f"(model={model_path.name}, reps={suite.repetitions}, mode={mode_label})..."
     )
-    if isinstance(suite, AgenticSuite):
+    if isinstance(suite, OpenAISessionSuite):
+        summary = run_openai_session_suite(
+            artifact=artifact,
+            model_path=model_path,
+            suite=suite,
+            hardware=hw,
+            store=store,
+            build_id=build_id,
+        )
+    elif isinstance(suite, AgenticSuite):
         summary = run_agentic_suite(
             artifact=artifact,
             model_path=model_path,
@@ -265,6 +287,12 @@ def cmd_baseline(args: argparse.Namespace, paths: WorkspacePaths) -> int:
     print(f"  Weighted Time    : {summary['weighted_total_time_s']:.3f} s")
     if "weighted_cache_hit_ratio" in summary:
         print(f"  Prefix Cache Hit : {summary['weighted_cache_hit_ratio'] * 100:.1f}%")
+    elif "cache_hit_ratio" in summary:
+        print(f"  Prefix Cache Hit : {summary['cache_hit_ratio'] * 100:.1f}%")
+    if "mean_ttft_ms" in summary:
+        print(f"  Mean TTFT        : {summary['mean_ttft_ms']:.1f} ms")
+    if "final_test_status" in summary:
+        print(f"  Agentic Quality  : {summary['final_test_status']}")
     for wl in summary["workloads"]:
         pp = wl["prefill_tps"]["mean"] if wl["prefill_tps"] else 0.0
         tg = wl["decode_tps"]["mean"] if wl["decode_tps"] else 0.0
@@ -561,10 +589,25 @@ def cmd_profile(args: argparse.Namespace, paths: WorkspacePaths) -> int:
         binaries=dict(build_row["binaries"]),
     )
 
-    print(
-        f"Profiling '{args.engine}' ({artifact.backend}) on {model_path.name} "
-        f"(profiler={args.profiler}, p={args.prompt_tokens}, n={args.output_tokens})..."
-    )
+    openai_suite: OpenAISessionSuite | None = None
+    if args.config and not args.classic:
+        cfg_p = Path(args.config)
+        if not cfg_p.is_absolute():
+            cfg_p = paths.root / cfg_p
+        if is_openai_session_config(cfg_p):
+            openai_suite = OpenAISessionSuite.from_file(cfg_p)
+
+    if openai_suite is not None:
+        print(
+            f"Profiling '{args.engine}' ({artifact.backend}) on {model_path.name} "
+            f"(profiler={args.profiler}, mode=openai_session '{openai_suite.name}', "
+            f"max_turns={openai_suite.max_turns}, target={openai_suite.target_seconds:.0f}s)..."
+        )
+    else:
+        print(
+            f"Profiling '{args.engine}' ({artifact.backend}) on {model_path.name} "
+            f"(profiler={args.profiler}, p={args.prompt_tokens}, n={args.output_tokens})..."
+        )
     report = collect_profile(
         artifact=artifact,
         model_path=model_path,
@@ -574,6 +617,7 @@ def cmd_profile(args: argparse.Namespace, paths: WorkspacePaths) -> int:
         prompt_tokens=args.prompt_tokens,
         output_tokens=args.output_tokens,
         build_id=int(build_row["id"]),
+        openai_session_suite=openai_suite,
     )
     prof_id = store.save_profile(report.to_dict())
 
@@ -878,8 +922,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_base.add_argument("--model", required=True, help="Path to GGUF model file.")
     p_base.add_argument(
         "--config",
-        default="configs/workloads.toml",
-        help="Workload suite TOML/JSON file (default: configs/workloads.toml).",
+        default="configs/agentic_long_session.json",
+        help="Workload suite JSON/TOML file (default: configs/agentic_long_session.json).",
     )
     p_base.add_argument("--repetitions", type=int, default=None, help="Override repetitions per workload.")
     p_base.add_argument("--warmup", type=int, default=None, help="Override warmup runs.")
@@ -923,7 +967,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval = sub.add_parser("evaluate-experiment", help="Build, validate, benchmark, and decide an experiment.")
     p_eval.add_argument("--exp", required=True, help="Experiment ID (e.g. exp_0001).")
     p_eval.add_argument("--model", required=True, help="Path to GGUF model file.")
-    p_eval.add_argument("--config", default="configs/workloads.toml", help="Workload suite TOML/JSON file.")
+    p_eval.add_argument("--config", default="configs/agentic_long_session.json", help="Workload suite JSON/TOML file (default: configs/agentic_long_session.json).")
     p_eval.add_argument(
         "--backend",
         default="auto",
@@ -968,7 +1012,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional separate agent CLI for hypothesis generation.",
     )
     p_opt.add_argument("--researcher-cmd", default=None, help="Command template for --researcher-agent custom.")
-    p_opt.add_argument("--config", default="configs/workloads.toml", help="Workload suite TOML/JSON file.")
+    p_opt.add_argument("--config", default="configs/agentic_long_session.json", help="Workload suite JSON/TOML file (default: configs/agentic_long_session.json).")
     p_opt.add_argument(
         "--backend",
         default="auto",
@@ -1038,8 +1082,18 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "nsys", "perf", "fallback"],
         help="Profiler backend (default: auto).",
     )
-    p_prof.add_argument("--prompt-tokens", type=int, default=512, help="Prompt tokens for profiling run.")
-    p_prof.add_argument("--output-tokens", type=int, default=128, help="Output tokens for profiling run.")
+    p_prof.add_argument(
+        "--config",
+        default="configs/agentic_long_session.json",
+        help="OpenAI multi-turn session JSON for realistic profiling (default: configs/agentic_long_session.json).",
+    )
+    p_prof.add_argument(
+        "--classic",
+        action="store_true",
+        help="Use classic single-shot bench profiling (--prompt-tokens/--output-tokens) instead of OpenAI multi-turn session.",
+    )
+    p_prof.add_argument("--prompt-tokens", type=int, default=512, help="Prompt tokens for --classic profiling run.")
+    p_prof.add_argument("--output-tokens", type=int, default=128, help="Output tokens for --classic profiling run.")
     p_prof.add_argument("--top", type=int, default=10, help="Number of top kernels to display.")
     p_prof.add_argument("--json", action="store_true", help="Print full JSON profile report.")
 
@@ -1048,7 +1102,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_comb.add_argument("--exp-a", required=True, help="First experiment ID.")
     p_comb.add_argument("--exp-b", required=True, help="Second experiment ID.")
     p_comb.add_argument("--model", default=None, help="Optional GGUF model path to immediately evaluate combined patch.")
-    p_comb.add_argument("--config", default="configs/workloads.toml", help="Workload suite TOML/JSON file.")
+    p_comb.add_argument("--config", default="configs/agentic_long_session.json", help="Workload suite JSON/TOML file (default: configs/agentic_long_session.json).")
     p_comb.add_argument("--backend", default="auto", choices=["auto", "cuda", "metal", "rocm", "vulkan", "cpu"])
     p_comb.add_argument("--min-speedup", type=float, default=1.01, help="Min S(E) to accept.")
     p_comb.add_argument("--skip-correctness", action="store_true", help="Skip llama-cli equivalence check.")
@@ -1075,7 +1129,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_tune.add_argument("--engine", required=True, help="Registered engine name.")
     p_tune.add_argument("--model", required=True, help="Path to GGUF model file.")
-    p_tune.add_argument("--config", default="configs/agentic_workloads.toml", help="Workload suite TOML/JSON file.")
+    p_tune.add_argument(
+        "--config",
+        default="configs/agentic_long_session.json",
+        help="Workload suite JSON/TOML file (default: configs/agentic_long_session.json).",
+    )
     p_tune.add_argument("--agent", required=True, choices=["codex", "agy", "claude", "opencode", "custom"])
     p_tune.add_argument("--cmd", default=None, help="Command template when --agent custom is used.")
     p_tune.add_argument("--max-trials", type=int, default=5, help="Max runtime flag sets to test (default: 5).")

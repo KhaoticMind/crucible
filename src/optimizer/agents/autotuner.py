@@ -14,9 +14,11 @@ from optimizer.agents.runner import build_agent_env, run_coding_agent
 from optimizer.config import WorkloadSuite, WorkspacePaths
 from optimizer.evaluation import (
     AgenticSuite,
+    OpenAISessionSuite,
     compare_runs,
     run_agentic_suite,
     run_baseline_suite,
+    run_openai_session_suite,
 )
 from optimizer.evaluation.agentic import _estimate_model_size_gib
 from optimizer.hardware.schema import HardwareProfile
@@ -248,7 +250,7 @@ def run_agentic_autotune(
 ) -> AutotuneSummary:
     """Run an agentic runtime-parameter autotuning loop (B1) without recompiling."""
     paths.ensure_dirs()
-    is_agentic = isinstance(suite, AgenticSuite)
+    is_agentic = isinstance(suite, (AgenticSuite, OpenAISessionSuite))
 
     if baseline_run_id is not None:
         baseline_run = store.get_benchmark_run(baseline_run_id)
@@ -349,7 +351,18 @@ def run_agentic_autotune(
 
         # Benchmark the proposed runtime args
         try:
-            if isinstance(suite, AgenticSuite):
+            if isinstance(suite, OpenAISessionSuite):
+                bench = run_openai_session_suite(
+                    artifact=artifact,
+                    model_path=model_path,
+                    suite=suite,
+                    hardware=hardware,
+                    store=store,
+                    build_id=build_id,
+                    run_kind="autotune",
+                    extra_server_args=proposal.extra_args,
+                )
+            elif isinstance(suite, AgenticSuite):
                 bench = run_agentic_suite(
                     artifact=artifact,
                     model_path=model_path,

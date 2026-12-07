@@ -15,6 +15,11 @@ from optimizer.adapters.base import BuildArtifact
 from optimizer.adapters.llama_cpp import parse_llama_bench_json
 from optimizer.adapters.strata import _auto_find_ple_gguf, _deterministic_token_line
 from optimizer.evaluation.agentic import _auto_gpu_layers
+from optimizer.evaluation.openai_session import (
+    OpenAISessionSuite,
+    execute_openai_session,
+    managed_openai_server,
+)
 from optimizer.hardware.schema import HardwareProfile
 from optimizer.profiling.schema import (
     KernelHotspot,
@@ -277,15 +282,24 @@ def collect_profile(
     output_tokens: int = 128,
     build_id: int | None = None,
     experiment_id: str | None = None,
-    timeout: float = 300.0,
+    timeout: float = 600.0,
+    openai_session_suite: OpenAISessionSuite | None = None,
 ) -> ProfileReport:
-    """Profile an engine build on the target model using nsys, perf, or fallback."""
+    """Profile an engine build on the target model using nsys, perf, or fallback.
+
+    When `openai_session_suite` is supplied, profiles a live multi-turn OpenAI coding-agent
+    session (thinking + tool calls + KV prefix reuse) under nsys.
+    """
     profiles_dir.mkdir(parents=True, exist_ok=True)
     chosen = select_profiler(hardware, artifact.backend, requested=profiler)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     tag = experiment_id or f"build_{build_id or 0}"
-    bench_cmd = _llama_bench_profile_cmd(
-        artifact, model_path, hardware, prompt_tokens, output_tokens, profiles_dir=profiles_dir
+    bench_cmd = (
+        []
+        if openai_session_suite is not None
+        else _llama_bench_profile_cmd(
+            artifact, model_path, hardware, prompt_tokens, output_tokens, profiles_dir=profiles_dir
+        )
     )
 
     if chosen == "nsys":
@@ -303,7 +317,7 @@ def collect_profile(
                 env["LD_LIBRARY_PATH"] = cuda_lib + os.pathsep + env.get("LD_LIBRARY_PATH", "")
 
             cpu_sample = _cpu_sampling_allowed()
-            prof_cmd = [
+            nsys_prefix = [
                 nsys_bin,
                 "profile",
                 "--trace=cuda,osrt",
@@ -311,12 +325,41 @@ def collect_profile(
                 "--force-overwrite=true",
                 "-o",
                 str(prefix),
-                *bench_cmd,
             ]
-            t0 = time.perf_counter()
-            p_run = subprocess.run(prof_cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
-            wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-            if p_run.returncode == 0 and rep_file.exists():
+            session_notes = ""
+            if openai_session_suite is not None:
+                t0 = time.perf_counter()
+                with managed_openai_server(
+                    artifact=artifact,
+                    model_path=model_path,
+                    hardware=hardware,
+                    ctx_size=openai_session_suite.ctx_size,
+                    extra_server_args=openai_session_suite.extra_server_args,
+                    cmd_prefix=nsys_prefix,
+                ) as (base_url, model_name):
+                    sess_res = execute_openai_session(
+                        base_url=base_url,
+                        model=model_name,
+                        suite=openai_session_suite,
+                        verbose=True,
+                    )
+                wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                session_notes = (
+                    f"OpenAI multi-turn session '{openai_session_suite.name}': "
+                    f"{sess_res['turns']} turns, max_ctx={sess_res['max_prompt_tokens']}, "
+                    f"gen={sess_res['total_completion_tokens']} tok @ {sess_res['overall_decode_tps']} tok/s, "
+                    f"mean_ttft={sess_res['mean_ttft_ms']}ms, cache_hit={sess_res['cache_hit_ratio']*100:.1f}%, "
+                    f"{sess_res['final_test_status']}."
+                )
+                run_ok = rep_file.exists()
+            else:
+                prof_cmd = [*nsys_prefix, *bench_cmd]
+                t0 = time.perf_counter()
+                p_run = subprocess.run(prof_cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+                wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                run_ok = p_run.returncode == 0 and rep_file.exists()
+
+            if run_ok:
                 stats_cmd = [
                     nsys_bin,
                     "stats",
@@ -348,9 +391,13 @@ def collect_profile(
                     if o_run.returncode == 0:
                         osrt_ops = parse_nsys_osrt_csv(o_run.stdout, max_items=10)
 
-                    # Optional companion CPU hotspots via Linux perf when available & permitted
+                    # Optional companion CPU hotspots via Linux perf (only for single-process CLI bench)
                     cpu_hotspots: list[KernelHotspot] = []
-                    perf_bin = find_profiler_binary("perf", hardware) if cpu_sample else None
+                    perf_bin = (
+                        find_profiler_binary("perf", hardware)
+                        if (cpu_sample and openai_session_suite is None and bench_cmd)
+                        else None
+                    )
                     if perf_bin and hardware.os.system == "Linux":
                         perf_data = profiles_dir / f"{artifact.engine_name}_{tag}_{stamp}.perf.data"
                         pr = subprocess.run(
@@ -389,6 +436,8 @@ def collect_profile(
                         if cpu_sample
                         else "CUDA + OS runtime (osrt) collected; CPU hardware sampling disabled by perf_event_paranoid>2."
                     )
+                    if session_notes:
+                        notes = f"{session_notes} {notes}".strip()
                     return ProfileReport(
                         profiler="nsys",
                         engine_name=artifact.engine_name,

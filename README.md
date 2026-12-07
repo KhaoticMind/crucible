@@ -44,20 +44,25 @@ Mantenha o repositório da engine **fora** desta árvore (ex.: `/tmp/llama.cpp` 
 
 O `--backend auto` detecta o melhor backend disponível (`cuda`, `metal`, `rocm`, `vulkan`, `cpu`), encontra `nvcc` mesmo fora do `PATH` padrão e configura a arquitetura de GPU diretamente a partir do `hardware_profile.json`.
 
-### 3. Executar baseline reproduzível
+### 3. Executar baseline e profiling (padrão: sessão agêntica multi-turno via API OpenAI)
+
+Por padrão, `./optimizer baseline`, `./optimizer profile`, `./optimizer autotune` e `./optimizer optimize` usam **`configs/agentic_long_session.json`** — uma sessão real de *coding agent* multi-turno via `/v1/chat/completions` (com *thinking*, *tool calls* em repositório virtual sem efeitos colaterais em disco, e reaproveitamento de KV prefix), funcionando identicamente contra **Strata**, **`llama-server`** ou qualquer servidor compatível com OpenAI:
 
 ```bash
-# Suíte padrão (prefill/decode em múltiplos tamanhos de contexto)
+# Baseline padrão (sessão agêntica multi-turno via API OpenAI)
 ./optimizer baseline \
-    --engine llama_cpp \
-    --model /caminho/para/modelo.gguf \
-    --config configs/workloads.toml
+    --engine strata \
+    --model /caminho/para/modelo.strata
 
-# Suíte agêntica multi-turno (prefix caching, tool-calling, coding, raciocínio via server)
-./optimizer baseline \
-    --engine llama_cpp \
-    --model /caminho/para/modelo.gguf \
-    --config configs/agentic_workloads.toml
+# Profiling padrão (nsys CUDA + OSRT + CPU sobre a sessão agêntica multi-turno)
+./optimizer profile \
+    --engine strata \
+    --model /caminho/para/modelo.strata
+
+# Alternativamente, suítes clássicas de prefill/decode ou contexto longo:
+./optimizer baseline --engine llama_cpp --model /caminho/para/modelo.gguf --config configs/workloads.toml
+./optimizer baseline --engine strata --model /caminho/para/modelo.strata --config configs/long_context_workloads.toml
+./optimizer profile --engine strata --model /caminho/para/modelo.strata --classic --prompt-tokens 16384 --output-tokens 1024
 ```
 
 Cada execução coleta automaticamente telemetria ao vivo de GPU/VRAM (`TelemetryMonitor`: pico de VRAM, VRAM livre mínima, utilização média de GPU, temperatura e potência) e persiste estatísticas no SQLite.

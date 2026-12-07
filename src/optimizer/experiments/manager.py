@@ -8,9 +8,11 @@ from optimizer.adapters import get_adapter
 from optimizer.config import WorkloadSuite, WorkspacePaths
 from optimizer.evaluation import (
     AgenticSuite,
+    OpenAISessionSuite,
     compare_runs,
     run_agentic_suite,
     run_baseline_suite,
+    run_openai_session_suite,
 )
 from optimizer.evaluation.agentic import _auto_gpu_layers
 from optimizer.hardware.schema import HardwareProfile
@@ -212,8 +214,18 @@ def evaluate_experiment(
         status="benchmarking",
     )
 
-    # Benchmark candidate (agentic multi-turn via llama-server or classic llama-bench)
-    if isinstance(suite, AgenticSuite):
+    # Benchmark candidate (OpenAI multi-turn session, agentic llama-server, or classic bench)
+    if isinstance(suite, OpenAISessionSuite):
+        bench_summary = run_openai_session_suite(
+            artifact=artifact,
+            model_path=model_path,
+            suite=suite,
+            hardware=hardware,
+            store=store,
+            build_id=build_id,
+            run_kind="experiment",
+        )
+    elif isinstance(suite, AgenticSuite):
         bench_summary = run_agentic_suite(
             artifact=artifact,
             model_path=model_path,
