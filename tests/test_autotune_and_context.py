@@ -1,0 +1,86 @@
+"""Unit tests for agentic autotuner, cuda_api_sum parsing, scope cooldown, and runtime_configs."""
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from optimizer.agents.autotuner import parse_runtime_config_json
+from optimizer.profiling.collectors import parse_nsys_csv_reports
+from optimizer.search.strategies import detect_stalled_scopes
+from optimizer.storage.db import ExperimentStore
+
+
+class TestAutotuneAndContext(unittest.TestCase):
+    def test_parse_nsys_cuda_api_sum(self) -> None:
+        sample = """Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+62.5,500000000,12000,41666.0,40000.0,1000.0,90000.0,2000.0,"cudaStreamSynchronize"
+25.0,200000000,45000,4444.0,4000.0,2000.0,15000.0,500.0,"cudaLaunchKernel"
+"""
+        kernels, memcpys, apis = parse_nsys_csv_reports(sample)
+        self.assertEqual(len(kernels), 0)
+        self.assertEqual(len(memcpys), 0)
+        self.assertEqual(len(apis), 2)
+        self.assertEqual(apis[0].name, "cudaStreamSynchronize")
+        self.assertEqual(apis[0].instances, 12000)
+        self.assertEqual(apis[0].category, "cuda_api")
+
+    def test_detect_stalled_scopes_resets_on_accept(self) -> None:
+        exps = [
+            {"id": "exp_0004", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["mmvq.cu"]},
+            {"id": "exp_0003", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["mmvq.cu"]},
+            {"id": "exp_0002", "hardware_fingerprint": "hw1", "status": "accepted", "scope": ["mmq.cu"]},
+            {"id": "exp_0001", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["mmq.cu"]},
+        ]
+        stalled = detect_stalled_scopes(exps, "hw1", consecutive_rejections=2)
+        self.assertEqual(stalled, ["mmvq.cu"])
+
+        # When newest experiment is accepted, nothing is stalled
+        exps_with_win = [
+            {"id": "exp_0005", "hardware_fingerprint": "hw1", "status": "accepted", "scope": ["mmvq.cu"]},
+            *exps,
+        ]
+        self.assertEqual(detect_stalled_scopes(exps_with_win, "hw1", consecutive_rejections=2), [])
+
+    def test_parse_runtime_config_json(self) -> None:
+        raw = '```json\n{"hypothesis": "Enable FA", "extra_args": ["--flash-attn", "on", "-ub", "1024"]}\n```'
+        cfg = parse_runtime_config_json(raw)
+        self.assertEqual(cfg.extra_args, ["--flash-attn", "on", "-ub", "1024"])
+
+        with self.assertRaises(ValueError):
+            parse_runtime_config_json('{"hypothesis": "Bad", "extra_args": ["--port", "9999"]}')
+
+    def test_runtime_configs_and_all_suite_baselines_storage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ExperimentStore(Path(tmp) / "experiments.db")
+            store.register_engine("llama_cpp", "llama_cpp", Path(tmp))
+
+            r1 = store.create_benchmark_run("baseline", "llama_cpp", None, "hw1", "default_phase1", "/m.gguf")
+            store.finish_benchmark_run(r1, "completed", {"weighted_decode_tps": 50.1})
+            r2 = store.create_benchmark_run("baseline", "llama_cpp", None, "hw1", "agentic_v1", "/m.gguf")
+            store.finish_benchmark_run(r2, "completed", {"weighted_decode_tps": 49.6, "weighted_cache_hit_ratio": 0.65})
+
+            all_b = store.get_latest_baselines_all_suites("llama_cpp", "hw1", "m.gguf")
+            self.assertEqual(set(all_b.keys()), {"default_phase1", "agentic_v1"})
+
+            cid = store.save_runtime_config(
+                engine_name="llama_cpp",
+                hardware_fingerprint="hw1",
+                suite_name="agentic_v1",
+                model_name="m.gguf",
+                hypothesis="Enable FA + cache-ram",
+                extra_args=["-fa", "on", "--cache-ram", "2048"],
+                score_s=1.08,
+                quality_passed=True,
+                accepted=True,
+                decision_reason="Accepted",
+            )
+            self.assertGreaterEqual(cid, 1)
+            best = store.get_best_runtime_config("llama_cpp", "hw1", "agentic_v1", "m.gguf")
+            self.assertIsNotNone(best)
+            assert best is not None
+            self.assertEqual(best["extra_args"], ["-fa", "on", "--cache-ram", "2048"])
+
+
+if __name__ == "__main__":
+    unittest.main()

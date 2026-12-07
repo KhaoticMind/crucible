@@ -1,0 +1,228 @@
+"""Researcher agent prompt building, JSON hypothesis parsing, and build self-repair prompts."""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from optimizer.agents.runner import _format_history, build_agent_env, run_coding_agent
+from optimizer.hardware.schema import HardwareProfile
+
+VALID_OPT_CLASSES = {"A_equivalent", "B_approximate", "C_algorithmic"}
+
+
+@dataclass
+class ProposedHypothesis:
+    hypothesis: str
+    proposed_change: str
+    optimization_class: str = "A_equivalent"
+    scope: list[str] = field(default_factory=list)
+    expected_metric: str = "total_time_s"
+    raw_output: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _compact_hw(hardware: HardwareProfile) -> dict[str, Any]:
+    primary = hardware.primary_gpu()
+    return {
+        "fingerprint": hardware.fingerprint(),
+        "os": {
+            "distro": hardware.os.distro or hardware.os.system,
+            "is_wsl": hardware.os.is_wsl,
+            "hugepages_kb": hardware.os.kernel_hugepages_kb,
+            "numa_nodes": hardware.os.numa_nodes,
+        },
+        "cpu": {
+            "model": hardware.cpu.model,
+            "cores": f"{hardware.cpu.physical_cores}C/{hardware.cpu.logical_cores}T",
+            "isa": hardware.cpu.isa,
+            "l1d_kb": hardware.cpu.l1d_kb,
+            "l2_kb": hardware.cpu.l2_kb,
+            "l3_kb": hardware.cpu.l3_kb,
+            "max_mhz": hardware.cpu.max_mhz,
+            "governor": hardware.cpu.governor,
+            "ram_bw_gbps": hardware.cpu.memory_bandwidth_gbps,
+        },
+        "memory_gib": hardware.memory.total_gib,
+        "gpu": (
+            {
+                "name": primary.name,
+                "vram_gib": primary.vram_gib,
+                "compute_capability": primary.compute_capability,
+                "sm_count": primary.sm_count,
+                "shared_mem_per_block_kb": primary.shared_mem_per_block_kb,
+                "vram_bw_gbps": primary.memory_bandwidth_gbps,
+            }
+            if primary
+            else None
+        ),
+        "interconnect": {
+            "pcie_h2d_gbps": hardware.interconnect.pcie_h2d_gbps,
+            "pcie_d2h_gbps": hardware.interconnect.pcie_d2h_gbps,
+            "transfer_latency_us": hardware.interconnect.transfer_latency_us,
+        },
+        "recommended_backend": hardware.recommended_backend(),
+    }
+
+
+def build_researcher_prompt(
+    engine_name: str,
+    hardware: HardwareProfile,
+    baseline_summary: dict[str, Any],
+    history: list[dict[str, Any]],
+    profile_evidence: dict[str, Any] | None = None,
+    template_path: Path | None = None,
+) -> str:
+    """Render the researcher prompt for generating a structured JSON hypothesis."""
+    default_tpl = Path(__file__).resolve().parents[3] / "prompts" / "researcher.md"
+    tpl_file = template_path or default_tpl
+    if tpl_file.exists():
+        template = tpl_file.read_text(encoding="utf-8")
+    else:
+        template = (
+            "Propose ONE optimization hypothesis in JSON for {engine_name}.\n"
+            "Hardware:\n{hardware_summary}\n"
+            "Baseline:\n{baseline_summary}\n"
+            "Profiling:\n{profile_summary}\n"
+            "History:\n{history_summary}\n"
+        )
+
+    prof_payload = profile_evidence or {"note": "Nenhum profiling coletado ainda; execute `./optimizer profile`."}
+    return template.format(
+        engine_name=engine_name,
+        hardware_summary=json.dumps(_compact_hw(hardware), indent=2),
+        baseline_summary=json.dumps(baseline_summary, indent=2),
+        profile_summary=json.dumps(prof_payload, indent=2),
+        history_summary=_format_history(history),
+    )
+
+
+def build_repair_prompt(
+    experiment: dict[str, Any],
+    build_error: str,
+    template_path: Path | None = None,
+) -> str:
+    """Render the build self-repair prompt when compilation fails."""
+    default_tpl = Path(__file__).resolve().parents[3] / "prompts" / "repair.md"
+    tpl_file = template_path or default_tpl
+    if tpl_file.exists():
+        template = tpl_file.read_text(encoding="utf-8")
+    else:
+        template = (
+            "Fix build failure in {worktree_path} for {experiment_id}.\n"
+            "Hypothesis: {hypothesis}\nChange: {proposed_change}\nError:\n{build_error}\n"
+        )
+    return template.format(
+        experiment_id=experiment["id"],
+        worktree_path=experiment.get("worktree_path") or "",
+        hypothesis=experiment["hypothesis"],
+        proposed_change=experiment["proposed_change"],
+        build_error=build_error[-2500:],
+    )
+
+
+def parse_hypothesis_json(text: str) -> ProposedHypothesis:
+    """Extract and validate a ProposedHypothesis JSON payload from agent output."""
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError("Researcher agent returned empty output")
+
+    candidates: list[str] = []
+    # 1. Prefer fenced ```json ... ``` blocks
+    for match in re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL | re.IGNORECASE):
+        candidates.append(match.group(1))
+    # 2. Fallback: outermost { ... } span
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(cleaned[start : end + 1])
+
+    parsed: dict[str, Any] | None = None
+    last_err: Exception | None = None
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict) and "hypothesis" in obj and "proposed_change" in obj:
+                parsed = obj
+                break
+        except json.JSONDecodeError as exc:
+            last_err = exc
+
+    if parsed is None:
+        raise ValueError(
+            f"Could not parse valid hypothesis JSON from researcher output: {last_err or cleaned[:200]}"
+        )
+
+    opt_class = str(parsed.get("optimization_class", "A_equivalent"))
+    if opt_class not in VALID_OPT_CLASSES:
+        opt_class = "A_equivalent"
+
+    raw_scope = parsed.get("scope", [])
+    if isinstance(raw_scope, str):
+        scope = [raw_scope]
+    elif isinstance(raw_scope, list):
+        scope = [str(s) for s in raw_scope if str(s).strip()]
+    else:
+        scope = []
+
+    hypothesis = str(parsed["hypothesis"]).strip()
+    proposed_change = str(parsed["proposed_change"]).strip()
+    if not hypothesis or not proposed_change:
+        raise ValueError("Both 'hypothesis' and 'proposed_change' must be non-empty")
+
+    return ProposedHypothesis(
+        hypothesis=hypothesis,
+        proposed_change=proposed_change,
+        optimization_class=opt_class,
+        scope=scope,
+        expected_metric=str(parsed.get("expected_metric", "total_time_s")).strip() or "total_time_s",
+        raw_output=cleaned,
+    )
+
+
+def propose_hypothesis_with_agent(
+    agent: str,
+    engine_name: str,
+    repo_path: Path,
+    hardware: HardwareProfile,
+    baseline_summary: dict[str, Any],
+    history: list[dict[str, Any]],
+    prompt_dir: Path,
+    iteration_tag: str,
+    profile_evidence: dict[str, Any] | None = None,
+    custom_cmd: str | None = None,
+    template_path: Path | None = None,
+    timeout: float = 600.0,
+    reasoning_effort: str | None = None,
+) -> ProposedHypothesis:
+    """Invoke a coding agent in researcher mode to propose a new structured hypothesis."""
+    prompt = build_researcher_prompt(
+        engine_name=engine_name,
+        hardware=hardware,
+        baseline_summary=baseline_summary,
+        history=history,
+        profile_evidence=profile_evidence,
+        template_path=template_path,
+    )
+    res = run_coding_agent(
+        agent=agent,
+        worktree_path=repo_path,
+        prompt=prompt,
+        prompt_dir=prompt_dir,
+        exp_id=f"research_{iteration_tag}",
+        custom_cmd=custom_cmd,
+        timeout=timeout,
+        dry_run=False,
+        read_only=True,
+        reasoning_effort=reasoning_effort,
+        env=build_agent_env(hardware),
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Researcher agent '{agent}' failed (exit {res.returncode}): {res.stderr[-1000:]}"
+        )
+    return parse_hypothesis_json(res.stdout)

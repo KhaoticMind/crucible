@@ -1,0 +1,82 @@
+# Realistic, isolated, deterministic multi-turn workload suite (agentic + coding + reasoning).
+# Replayed against an isolated localhost llama-server with ZERO side effects on disk.
+
+[suite]
+name = "agentic_v1"
+mode = "agentic"
+repetitions = 3
+warmup_runs = 1
+cooldown_seconds = 1.0
+ctx_size = 8192
+cache_reuse = 256
+
+[[scenarios]]
+name = "agentic_bugfix_5turns"
+weight = 0.40
+n_predict = 96
+system_prompt = """You are an autonomous software engineering agent operating inside a Python repository.
+Available tools (respond with JSON tool calls when needed):
+- read_file(path: str, start_line: int, end_line: int) -> str
+- grep_search(pattern: str, path: str) -> list[str]
+- edit_file(path: str, target: str, replacement: str) -> str
+- run_tests(command: str) -> str
+
+Repository layout:
+- src/cache/lru.py: Thread-safe LRU cache with TTL expiration and metrics counters.
+- src/cache/store.py: Sharded in-memory key-value backend with eviction callbacks.
+- src/http/router.py: Async request router with middleware hooks and rate limiting.
+- tests/test_lru.py: Unit tests for concurrency, TTL expiration, and eviction order.
+
+Coding standards:
+1. Keep changes minimal, deterministic, and strictly typed.
+2. Always preserve thread safety under concurrent readers and writers.
+3. Never modify test assertions to hide bugs; fix the root cause in src/.
+"""
+turns = [
+  "User: Our CI failed in tests/test_lru.py::test_ttl_eviction_order with KeyError on expired key lookup. Investigate the root cause.",
+  "Tool[grep_search]: src/cache/lru.py:42: def get(self, key): entry = self._data.get(key)\nsrc/cache/lru.py:47: if entry.expires_at < now: del self._data[key]",
+  "Tool[read_file src/cache/lru.py:35-65]:\nclass LRUCache:\n  def get(self, key):\n    entry = self._data.get(key)\n    if entry is None: return None\n    if entry.expires_at < time.monotonic():\n      del self._data[key]\n      self._order.remove(key)\n      return None\n    self._order.move_to_end(key)\n    return entry.value",
+  "Tool[run_tests]: FAILED tests/test_lru.py::test_ttl_eviction_order - ValueError: list.remove(x): x not in list under 8 worker threads because get() mutates _data and _order without acquiring self._lock.",
+  "Tool[edit_file]: Wrapped get() expiration and move_to_end() inside `with self._lock:`. Re-ran pytest: 14 passed in 0.18s. Provide a concise final summary."
+]
+
+[[scenarios]]
+name = "agentic_prefix_reuse"
+weight = 0.25
+n_predict = 64
+reset_between_turns = true
+system_prompt = """You are a systems performance analyst inspecting a C++/CUDA inference engine codebase.
+Key subsystems:
+1. ggml/src/ggml-cuda/mmq.cu: Quantized matrix multiplication kernels (Q4_K, Q5_K, Q6_K) using shared memory tiles and dp4a / Tensor Core instructions.
+2. ggml/src/ggml-cuda/mmvq.cu: Matrix-vector quantized decode kernels optimized for batch=1 with warp-level reductions and coalesced weight loads.
+3. ggml/src/ggml-cuda/fattn.cu: Flash Attention kernels supporting F16, Q8_0, and Q4_0 KV caches with head dimensions 64, 128, and 256.
+4. ggml/src/ggml-cuda/gated_delta_net.cu: Linear recurrent attention kernels used by hybrid models such as Qwen3.5.
+5. tools/server/server.cpp: HTTP inference server with slot management, KV prefix caching, and continuous batching.
+Answer concisely in 2 sentences based on this context.
+"""
+turns = [
+  "Query 1: Which file implements batch=1 quantized decode matrix-vector kernels and what is its main bottleneck?",
+  "Query 2: Which file manages HTTP slot matching and KV prefix caching across agentic turns?",
+  "Query 3: Which kernel family is used by hybrid models like Qwen3.5 for recurrent linear attention?",
+  "Query 4: Which file handles multi-token quantized prefill matrix multiplication with shared memory tiles?"
+]
+
+[[scenarios]]
+name = "coding_refactor"
+weight = 0.20
+n_predict = 128
+system_prompt = """You are a senior Python engineer. Write clean, dependency-free Python 3.11+ code with type annotations."""
+turns = [
+  "Write a Python function `merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]` that merges overlapping closed intervals.",
+  "Now add a second function `interval_coverage(intervals: list[tuple[int, int]]) -> int` that returns the total integer span covered using `merge_intervals`."
+]
+
+[[scenarios]]
+name = "general_reasoning_qa"
+weight = 0.15
+n_predict = 96
+system_prompt = """You are a precise technical assistant. Show brief step-by-step reasoning and state the final answer clearly."""
+turns = [
+  "A GPU has 448 GB/s memory bandwidth and a model reads 14 GB of weights per token during decode. What is the idealized decode ceiling in tokens/s?",
+  "If effective memory utilization is 75%, what is the realistic decode speed in tokens/s?"
+]

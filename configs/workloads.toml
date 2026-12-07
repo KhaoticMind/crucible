@@ -1,0 +1,40 @@
+# Default workload suite for reproducible LLM inference baselines.
+# Override or duplicate this file per model / hardware profile.
+
+[suite]
+name = "default_phase1"
+repetitions = 3
+warmup_runs = 1
+cooldown_seconds = 2.0
+
+[[workloads]]
+name = "short_chat"
+prompt_tokens = 512
+output_tokens = 128
+batch_size = 512
+ubatch_size = 512
+weight = 0.25
+
+[[workloads]]
+name = "medium_context"
+prompt_tokens = 2048
+output_tokens = 256
+batch_size = 512
+ubatch_size = 512
+weight = 0.35
+
+[[workloads]]
+name = "long_prefill"
+prompt_tokens = 4096
+output_tokens = 128
+batch_size = 512
+ubatch_size = 512
+weight = 0.20
+
+[[workloads]]
+name = "decode_heavy"
+prompt_tokens = 256
+output_tokens = 512
+batch_size = 512
+ubatch_size = 512
+weight = 0.20

@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local harness runtime state (machine-specific profiles, DB, builds, worktrees, traces)
+workspace/
+
+# External engines, models, and heavy binary/profiling artifacts
+engines/
+models/
+*.gguf
+*.bin
+*.nsys-rep
+*.ncu-rep
+*.sqlite
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.perf.data
+*.perf.data.old
+.ccache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*~
+.vscode/
+.idea/

@@ -1,0 +1,18 @@
+# General harness configuration (Phase 1+)
+
+[workspace]
+dir = "workspace"
+database = "workspace/experiments.db"
+hardware_profile = "workspace/hardware_profile.json"
+artifacts_dir = "workspace/artifacts"
+
+[build]
+# auto | cuda | metal | rocm | vulkan | cpu
+backend = "auto"
+build_type = "Release"
+use_ccache = true
+use_ninja = true
+
+[constraints]
+preserve_quality = true
+max_gpu_temp_c = 88.0

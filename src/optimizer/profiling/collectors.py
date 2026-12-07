@@ -1,0 +1,362 @@
+"""Portable CPU/GPU performance profilers (Nsight Systems, Linux perf, and fallback)."""
+from __future__ import annotations
+
+import csv
+import io
+import os
+import re
+import shutil
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+from optimizer.adapters.base import BuildArtifact
+from optimizer.adapters.llama_cpp import parse_llama_bench_json
+from optimizer.hardware.schema import HardwareProfile
+from optimizer.profiling.schema import (
+    KernelHotspot,
+    ProfileReport,
+    classify_bottlenecks,
+)
+
+
+def find_profiler_binary(name: str, hardware: HardwareProfile) -> str | None:
+    """Locate a profiler binary in PATH or CUDA_HOME/bin."""
+    found = shutil.which(name)
+    if found:
+        return found
+    if hardware.toolchain.cuda_home and name in {"nsys", "ncu"}:
+        cand = Path(hardware.toolchain.cuda_home) / "bin" / name
+        if cand.exists():
+            return str(cand)
+    return None
+
+
+def select_profiler(hardware: HardwareProfile, backend: str, requested: str = "auto") -> str:
+    """Pick the best available profiler for this hardware and backend."""
+    if requested != "auto":
+        return requested.lower()
+    if backend == "cuda" and find_profiler_binary("nsys", hardware):
+        return "nsys"
+    if hardware.os.system == "Linux" and find_profiler_binary("perf", hardware):
+        return "perf"
+    return "fallback"
+
+
+def parse_nsys_csv_reports(
+    csv_text: str,
+) -> tuple[list[KernelHotspot], list[KernelHotspot], list[KernelHotspot]]:
+    """Parse `nsys stats --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_api_sum --format csv`."""
+    kernels: list[KernelHotspot] = []
+    memcpys: list[KernelHotspot] = []
+    api_ops: list[KernelHotspot] = []
+
+    lines = csv_text.splitlines()
+    sections: list[list[str]] = []
+    current: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            if current:
+                sections.append(current)
+                current = []
+            continue
+        if stripped.startswith("Generating") or stripped.startswith("Processing") or stripped.startswith("NOTICE:"):
+            continue
+        if stripped.startswith("Time (%)") and current:
+            sections.append(current)
+            current = [line]
+        else:
+            current.append(line)
+    if current:
+        sections.append(current)
+
+    for sec in sections:
+        header_idx = next((i for i, l in enumerate(sec) if l.strip().startswith("Time (%)")), None)
+        if header_idx is None:
+            continue
+        reader = csv.DictReader(io.StringIO("\n".join(sec[header_idx:])))
+        fieldnames = reader.fieldnames or []
+        is_memcpy = any("Operation" in f for f in fieldnames)
+        is_api = any("Num Calls" in f for f in fieldnames)
+        name_col = next((f for f in fieldnames if "Operation" in f or "Name" in f), None)
+        time_pct_col = next((f for f in fieldnames if "Time (%)" in f), None)
+        total_col = next((f for f in fieldnames if "Total Time" in f), None)
+        inst_col = next((f for f in fieldnames if "Instances" in f or "Count" in f or "Num Calls" in f), None)
+        avg_col = next((f for f in fieldnames if "Avg" in f), None)
+        if not (name_col and time_pct_col and total_col):
+            continue
+
+        def _to_ms(raw: str, col_name: str) -> float:
+            val = float(raw.replace(",", ""))
+            low = col_name.lower()
+            if "(ns)" in low:
+                return val / 1e6
+            if "(us)" in low or "(µs)" in low:
+                return val / 1e3
+            if "(s)" in low:
+                return val * 1e3
+            return val
+
+        def _to_us(raw: str, col_name: str) -> float:
+            val = float(raw.replace(",", ""))
+            low = col_name.lower()
+            if "(ns)" in low:
+                return val / 1e3
+            if "(ms)" in low:
+                return val * 1e3
+            if "(s)" in low:
+                return val * 1e6
+            return val
+
+        for row in reader:
+            name = (row.get(name_col) or "").strip()
+            if not name:
+                continue
+            try:
+                pct = float((row.get(time_pct_col) or "0").replace(",", ""))
+                tot_ms = _to_ms(row.get(total_col) or "0", total_col)
+                inst = int(float((row.get(inst_col) or "0").replace(",", ""))) if inst_col else 0
+                avg_us = _to_us(row.get(avg_col) or "0", avg_col) if (avg_col and row.get(avg_col)) else 0.0
+            except ValueError:
+                continue
+
+            cat = "cuda_memcpy" if is_memcpy else ("cuda_api" if is_api else "cuda_kernel")
+            spot = KernelHotspot(
+                name=name,
+                time_pct=round(pct, 2),
+                total_time_ms=round(tot_ms, 3),
+                instances=inst,
+                avg_us=round(avg_us, 2),
+                category=cat,
+            )
+            if is_memcpy:
+                memcpys.append(spot)
+            elif is_api:
+                api_ops.append(spot)
+            else:
+                kernels.append(spot)
+
+    kernels.sort(key=lambda k: k.time_pct, reverse=True)
+    memcpys.sort(key=lambda m: m.time_pct, reverse=True)
+    api_ops.sort(key=lambda a: a.time_pct, reverse=True)
+    return kernels, memcpys, api_ops
+
+
+def parse_nsys_csv_output(csv_text: str) -> tuple[list[KernelHotspot], list[KernelHotspot]]:
+    """Backwards-compatible wrapper returning (kernels, memcpys)."""
+    kernels, memcpys, _ = parse_nsys_csv_reports(csv_text)
+    return kernels, memcpys
+
+
+def parse_perf_report_stdio(report_text: str, max_symbols: int = 15) -> list[KernelHotspot]:
+    """Parse `perf report --stdio --no-children` into KernelHotspot symbols."""
+    hotspots: list[KernelHotspot] = []
+    # Format: "  24.13%  llama-bench  libggml-cpu.so  [.] ggml_vec_dot_q4_K_q8_K"
+    pattern = re.compile(r"^\s*([\d.]+)%\s+\S+\s+\S+\s+\[.\]\s+(.+?)\s*$")
+    for line in report_text.splitlines():
+        m = pattern.match(line)
+        if not m:
+            continue
+        pct = float(m.group(1))
+        sym = m.group(2).strip()
+        hotspots.append(
+            KernelHotspot(
+                name=sym,
+                time_pct=round(pct, 2),
+                total_time_ms=0.0,
+                instances=0,
+                avg_us=0.0,
+                category="cpu_symbol",
+            )
+        )
+        if len(hotspots) >= max_symbols:
+            break
+    return hotspots
+
+
+def _llama_bench_profile_cmd(
+    artifact: BuildArtifact,
+    model_path: Path,
+    hardware: HardwareProfile,
+    prompt_tokens: int,
+    output_tokens: int,
+) -> list[str]:
+    bench_bin = artifact.binaries.get("llama-bench")
+    if not bench_bin or not Path(bench_bin).exists():
+        raise FileNotFoundError(f"llama-bench binary not found: {bench_bin}")
+    ngl = "0" if artifact.backend == "cpu" else "99"
+    threads = str(hardware.cpu.physical_cores or hardware.cpu.logical_cores)
+    return [
+        bench_bin,
+        "-m",
+        str(model_path),
+        "-p",
+        str(prompt_tokens),
+        "-n",
+        str(output_tokens),
+        "-r",
+        "1",
+        "-ngl",
+        ngl,
+        "-t",
+        threads,
+        "-o",
+        "json",
+    ]
+
+
+def collect_profile(
+    artifact: BuildArtifact,
+    model_path: Path,
+    hardware: HardwareProfile,
+    profiles_dir: Path,
+    profiler: str = "auto",
+    prompt_tokens: int = 512,
+    output_tokens: int = 128,
+    build_id: int | None = None,
+    experiment_id: str | None = None,
+    timeout: float = 300.0,
+) -> ProfileReport:
+    """Profile an engine build on the target model using nsys, perf, or fallback."""
+    profiles_dir.mkdir(parents=True, exist_ok=True)
+    chosen = select_profiler(hardware, artifact.backend, requested=profiler)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    tag = experiment_id or f"build_{build_id or 0}"
+    bench_cmd = _llama_bench_profile_cmd(artifact, model_path, hardware, prompt_tokens, output_tokens)
+
+    if chosen == "nsys":
+        nsys_bin = find_profiler_binary("nsys", hardware)
+        if not nsys_bin:
+            chosen = "fallback"
+        else:
+            prefix = profiles_dir / f"{artifact.engine_name}_{tag}_{stamp}"
+            rep_file = Path(f"{prefix}.nsys-rep")
+            env = os.environ.copy()
+            if hardware.toolchain.cuda_home:
+                cuda_bin = str(Path(hardware.toolchain.cuda_home) / "bin")
+                env["PATH"] = cuda_bin + os.pathsep + env.get("PATH", "")
+
+            prof_cmd = [
+                nsys_bin,
+                "profile",
+                "--trace=cuda",
+                "--force-overwrite=true",
+                "-o",
+                str(prefix),
+                *bench_cmd,
+            ]
+            p_run = subprocess.run(prof_cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+            if p_run.returncode == 0 and rep_file.exists():
+                stats_cmd = [
+                    nsys_bin,
+                    "stats",
+                    "--report",
+                    "cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_api_sum",
+                    "--format",
+                    "csv",
+                    "--force-export=true",
+                    str(rep_file),
+                ]
+                s_run = subprocess.run(stats_cmd, env=env, capture_output=True, text=True, timeout=120.0, check=False)
+                if s_run.returncode == 0:
+                    kernels, memcpys, api_ops = parse_nsys_csv_reports(s_run.stdout)
+                    tags, summary = classify_bottlenecks(kernels, memcpys)
+                    return ProfileReport(
+                        profiler="nsys",
+                        engine_name=artifact.engine_name,
+                        hardware_fingerprint=hardware.fingerprint(),
+                        model_name=model_path.name,
+                        backend=artifact.backend,
+                        collected_at=datetime.now(timezone.utc).isoformat(),
+                        build_id=build_id,
+                        experiment_id=experiment_id,
+                        raw_report_path=str(rep_file),
+                        top_kernels=kernels[:20],
+                        memcpy_ops=memcpys[:10],
+                        cuda_api_ops=api_ops[:10],
+                        bottleneck_tags=tags,
+                        bottleneck_summary=summary,
+                    )
+            # Graceful fallback if nsys failed (e.g., restricted container permissions)
+            chosen = "fallback"
+
+    if chosen == "perf":
+        perf_bin = find_profiler_binary("perf", hardware)
+        if not perf_bin:
+            chosen = "fallback"
+        else:
+            perf_data = profiles_dir / f"{artifact.engine_name}_{tag}_{stamp}.perf.data"
+            rec_cmd = [perf_bin, "record", "-F", "99", "-o", str(perf_data), "--", *bench_cmd]
+            r_run = subprocess.run(rec_cmd, capture_output=True, text=True, timeout=timeout, check=False)
+            if r_run.returncode == 0 and perf_data.exists():
+                rep_cmd = [perf_bin, "report", "--stdio", "--no-children", "-i", str(perf_data)]
+                s_run = subprocess.run(rep_cmd, capture_output=True, text=True, timeout=60.0, check=False)
+                if s_run.returncode == 0:
+                    symbols = parse_perf_report_stdio(s_run.stdout)
+                    tags, summary = classify_bottlenecks(symbols, [])
+                    return ProfileReport(
+                        profiler="perf",
+                        engine_name=artifact.engine_name,
+                        hardware_fingerprint=hardware.fingerprint(),
+                        model_name=model_path.name,
+                        backend=artifact.backend,
+                        collected_at=datetime.now(timezone.utc).isoformat(),
+                        build_id=build_id,
+                        experiment_id=experiment_id,
+                        raw_report_path=str(perf_data),
+                        top_kernels=symbols,
+                        memcpy_ops=[],
+                        bottleneck_tags=tags,
+                        bottleneck_summary=summary,
+                    )
+            chosen = "fallback"
+
+    # Portable wall-clock fallback (works on any OS/hardware without profiler permissions)
+    run = subprocess.run(bench_cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    if run.returncode != 0:
+        raise RuntimeError(f"Fallback profile run failed (exit {run.returncode}): {run.stderr[-800:]}")
+    samples = parse_llama_bench_json(run.stdout, prompt_tokens=prompt_tokens, output_tokens=output_tokens)
+    hotspots: list[KernelHotspot] = []
+    if samples:
+        s0 = samples[0]
+        pp_ms = (s0.prefill_time_s or 0.0) * 1000.0
+        tg_ms = (s0.decode_time_s or 0.0) * 1000.0
+        tot = (pp_ms + tg_ms) or 1.0
+        hotspots = [
+            KernelHotspot(
+                name=f"decode_phase ({output_tokens} tok @ {s0.decode_tps or 0:.1f} t/s)",
+                time_pct=round((tg_ms / tot) * 100.0, 2),
+                total_time_ms=round(tg_ms, 2),
+                instances=output_tokens,
+                avg_us=round((tg_ms * 1000.0) / max(1, output_tokens), 2),
+                category="phase_breakdown",
+            ),
+            KernelHotspot(
+                name=f"prefill_phase ({prompt_tokens} tok @ {s0.prefill_tps or 0:.1f} t/s)",
+                time_pct=round((pp_ms / tot) * 100.0, 2),
+                total_time_ms=round(pp_ms, 2),
+                instances=1,
+                avg_us=round(pp_ms * 1000.0, 2),
+                category="phase_breakdown",
+            ),
+        ]
+        hotspots.sort(key=lambda h: h.time_pct, reverse=True)
+
+    tags, summary = classify_bottlenecks(hotspots, [])
+    return ProfileReport(
+        profiler="fallback",
+        engine_name=artifact.engine_name,
+        hardware_fingerprint=hardware.fingerprint(),
+        model_name=model_path.name,
+        backend=artifact.backend,
+        collected_at=datetime.now(timezone.utc).isoformat(),
+        build_id=build_id,
+        experiment_id=experiment_id,
+        raw_report_path=None,
+        top_kernels=hotspots,
+        memcpy_ops=[],
+        bottleneck_tags=tags,
+        bottleneck_summary=summary,
+        notes="Collected via portable phase breakdown fallback.",
+    )
