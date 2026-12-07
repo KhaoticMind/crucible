@@ -94,9 +94,20 @@ def select_best_parent(
     return max(matching, key=lambda e: float(e["score_s"]))
 
 
-def _is_build_error(exc: Exception) -> bool:
+def _is_repairable_error(exc: Exception) -> bool:
+    """Return True for compilation failures or runtime crashes that the agent can self-repair."""
     msg = str(exc).lower()
-    return "cmake build failed" in msg or "cmake configure failed" in msg
+    markers = (
+        "cmake build failed",
+        "cmake configure failed",
+        "cargo build failed",
+        "build failed",
+        "llama-bench failed",
+        "llama-cli failed",
+        "llama-server exited prematurely",
+        "remote end closed connection",
+    )
+    return any(m in msg for m in markers)
 
 
 def _resolve_step_threshold(min_speedup: float | str, base_score: float) -> float | str:
@@ -494,9 +505,9 @@ def run_optimization_loop(
                     )
                 break
             except Exception as exc:
-                if _is_build_error(exc) and attempt < budget.max_build_retries:
+                if _is_repairable_error(exc) and attempt < budget.max_build_retries:
                     log_fn(
-                        f"[optimize] {exp_id} build failed (attempt {attempt + 1}), requesting self-repair..."
+                        f"[optimize] {exp_id} build/runtime failed (attempt {attempt + 1}), requesting self-repair..."
                     )
                     repair_prompt = build_repair_prompt(
                         experiment=exp,

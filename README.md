@@ -166,7 +166,23 @@ Também é possível rodar contra um binário `llama-bench` já compilado:
     --model /caminho/para/modelo.gguf \
     --config configs/agentic_workloads.toml \
     --agent codex \
+    --web-search \
     --max-trials 5
+```
+
+## Fase 6 — Múltiplas Engines (`llama_cpp`, `ik_llama_cpp`, `strata`, `vllm`, `custom`)
+
+```bash
+# Registrar engines adicionais (Strata, vLLM ou engine custom via custom_engine.toml)
+./optimizer register-engine --type strata --path /caminho/para/strata
+./optimizer register-engine --type vllm --path /caminho/para/vllm
+./optimizer register-engine --type custom --path /caminho/para/minha-engine --name custom_moe
+
+# Comparar melhores resultados lado a lado entre engines no mesmo hardware/modelo
+./optimizer compare-engines --suite agentic_v1
+
+# Exportar o melhor patch filtrado por modelo específico
+./optimizer export-best --engine llama_cpp --model /caminho/para/modelo.gguf --output best.patch
 ```
 
 ## Testes

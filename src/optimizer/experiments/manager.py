@@ -276,9 +276,12 @@ def export_best_patch(
     engine_name: str,
     hardware_fingerprint: str | None = None,
     output_path: Path | None = None,
+    model_name: str | None = None,
 ) -> dict[str, Any]:
     """Export the cumulative unified diff patch of the best accepted experiment."""
-    accepted = store.list_experiments(limit=200, engine_name=engine_name, status="accepted")
+    accepted = store.list_experiments(
+        limit=200, engine_name=engine_name, status="accepted", model_name=model_name
+    )
     candidates = [
         e
         for e in accepted
@@ -288,6 +291,7 @@ def export_best_patch(
     if not candidates:
         raise ValueError(
             f"No accepted experiments found for engine='{engine_name}'"
+            + (f", model='{model_name}'" if model_name else "")
             + (f" on hardware='{hardware_fingerprint}'." if hardware_fingerprint else ".")
         )
     best = max(candidates, key=lambda e: float(e["score_s"]))

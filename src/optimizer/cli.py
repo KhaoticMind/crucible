@@ -503,12 +503,14 @@ def cmd_export_best(args: argparse.Namespace, paths: WorkspacePaths) -> int:
     store = ExperimentStore(paths.db_path)
     hw_fp = None if args.any_hardware else _load_or_discover_hardware(paths, store).fingerprint()
     out_path = Path(args.output) if args.output else None
+    model_name = Path(args.model).name if args.model else None
     try:
         info = export_best_patch(
             store=store,
             engine_name=args.engine,
             hardware_fingerprint=hw_fp,
             output_path=out_path,
+            model_name=model_name,
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -757,6 +759,61 @@ def cmd_autotune(args: argparse.Namespace, paths: WorkspacePaths) -> int:
     return 0
 
 
+def cmd_compare_engines(args: argparse.Namespace, paths: WorkspacePaths) -> int:
+    if not paths.db_path.exists():
+        print("No experiments database found yet.")
+        return 0
+    store = ExperimentStore(paths.db_path)
+    hw_fp = None if args.any_hardware else _load_or_discover_hardware(paths, store).fingerprint()
+    model_filter = Path(args.model).name if args.model else None
+
+    runs = store.list_benchmark_runs(limit=500)
+    best_by_engine: dict[tuple[str, str, str], dict[str, object]] = {}
+    for r in runs:
+        if r["status"] != "completed":
+            continue
+        if hw_fp and r["hardware_fingerprint"] != hw_fp:
+            continue
+        if model_filter and r["model_name"] != model_filter:
+            continue
+        if args.suite and r["suite_name"] != args.suite:
+            continue
+        key = (str(r["engine_name"]), str(r["model_name"]), str(r["suite_name"]))
+        tg = float((r.get("summary") or {}).get("weighted_decode_tps") or 0.0)
+        prev = best_by_engine.get(key)
+        if prev is None or tg > float(prev["decode_tps"]):
+            best_by_engine[key] = {
+                "run_id": r["id"],
+                "engine": r["engine_name"],
+                "backend": r.get("backend") or "-",
+                "model": r["model_name"],
+                "suite": r["suite_name"],
+                "kind": r["run_kind"],
+                "decode_tps": tg,
+                "prefill_tps": float((r.get("summary") or {}).get("weighted_prefill_tps") or 0.0),
+                "time_s": float((r.get("summary") or {}).get("weighted_total_time_s") or 0.0),
+            }
+
+    if not best_by_engine:
+        print("No completed benchmark runs matched the filter.")
+        return 0
+
+    rows = sorted(best_by_engine.values(), key=lambda x: (str(x["model"]), str(x["suite"]), -float(x["decode_tps"])))
+    header = (
+        f"{'Engine':<14} {'Backend':<7} {'Kind':<10} {'Suite':<15} "
+        f"{'Model':<26} {'Decode t/s':>10} {'Prefill t/s':>11} {'Time(s)':>8}"
+    )
+    print(header)
+    print("-" * len(header))
+    for row in rows:
+        print(
+            f"{str(row['engine']):<14} {str(row['backend']):<7} {str(row['kind']):<10} "
+            f"{str(row['suite'])[:15]:<15} {str(row['model'])[:26]:<26} "
+            f"{float(row['decode_tps']):>10.2f} {float(row['prefill_tps']):>11.2f} {float(row['time_s']):>8.2f}"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="optimizer",
@@ -780,7 +837,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_hw.add_argument("--no-db", action="store_true", help="Do not persist profile into SQLite.")
 
     p_reg = sub.add_parser("register-engine", help="Register a local inference engine repository.")
-    p_reg.add_argument("--type", required=True, choices=["llama_cpp", "ik_llama_cpp"])
+    p_reg.add_argument(
+        "--type",
+        required=True,
+        choices=["llama_cpp", "ik_llama_cpp", "strata", "vllm", "custom"],
+    )
     p_reg.add_argument("--path", required=True, help="Path to local engine repository.")
     p_reg.add_argument("--name", default=None, help="Logical name for the registered engine.")
 
@@ -950,6 +1011,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exp = sub.add_parser("export-best", help="Export cumulative patch of the best accepted experiment.")
     p_exp.add_argument("--engine", required=True, help="Registered engine name.")
+    p_exp.add_argument("--model", default=None, help="Optional model path/name to filter accepted experiments.")
     p_exp.add_argument("--output", default=None, help="Destination patch file (prints to stdout if omitted).")
     p_exp.add_argument("--any-hardware", action="store_true", help="Ignore current hardware fingerprint filter.")
 
@@ -1017,6 +1079,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Enable live web search for the Autotuner agent (e.g. `codex --search`).",
     )
 
+    # Phase 6 commands
+    p_cmp = sub.add_parser("compare-engines", help="Compare best results across multiple registered engines.")
+    p_cmp.add_argument("--model", default=None, help="Optional model path/name filter.")
+    p_cmp.add_argument("--suite", default=None, help="Optional workload suite name filter.")
+    p_cmp.add_argument("--any-hardware", action="store_true", help="Compare across all hardware fingerprints.")
+
     return parser
 
 
@@ -1043,6 +1111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "tree": cmd_tree,
         "validate-quality": cmd_validate_quality,
         "autotune": cmd_autotune,
+        "compare-engines": cmd_compare_engines,
     }
     return dispatch[args.command](args, paths)
 
