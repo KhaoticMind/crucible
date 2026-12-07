@@ -143,6 +143,7 @@ class TestOpenAISessionSuite(unittest.TestCase):
                     max_turns=4,
                     max_tokens_per_turn=64,
                     target_seconds=30.0,
+                    repetitions=1,
                 )
                 summary = run_openai_session_suite(
                     artifact=artifact,

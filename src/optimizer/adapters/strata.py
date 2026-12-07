@@ -312,6 +312,9 @@ class StrataAdapter:
             needed_ctx = max(8192, workload.prompt_tokens + workload.output_tokens + 256)
             cmd.extend(["--max-ctx", str(needed_ctx)])
 
+        if not _has_flag(extra, "--usage-profile"):
+            cmd.extend(["--usage-profile", "off"])
+
         env = os.environ.copy()
         if hardware.toolchain.cuda_home:
             cuda_lib = str(Path(hardware.toolchain.cuda_home) / "lib64")

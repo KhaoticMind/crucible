@@ -25,6 +25,7 @@ from typing import Any, Iterator
 from optimizer.adapters.base import BuildArtifact
 from optimizer.adapters.strata import _auto_find_ple_gguf
 from optimizer.evaluation.agentic import _auto_gpu_layers
+from optimizer.evaluation.stats import summarize
 from optimizer.hardware.schema import HardwareProfile
 from optimizer.hardware.telemetry import TelemetryMonitor, capture_telemetry
 from optimizer.storage.db import ExperimentStore
@@ -110,7 +111,7 @@ class OpenAISessionSuite:
     target_seconds: float = 240.0
     ctx_size: int = 32768
     temperature: float = 0.0
-    repetitions: int = 1
+    repetitions: int = 3
     warmup_runs: int = 0
     cooldown_seconds: float = 1.0
     extra_server_args: list[str] = field(default_factory=list)
@@ -129,7 +130,7 @@ class OpenAISessionSuite:
             target_seconds=float(data.get("target_seconds", 240.0)),
             ctx_size=int(data.get("ctx_size", 32768)),
             temperature=float(data.get("temperature", 0.0)),
-            repetitions=int(data.get("repetitions", 1)),
+            repetitions=int(data.get("repetitions", 3)),
             warmup_runs=int(data.get("warmup_runs", 0)),
             cooldown_seconds=float(data.get("cooldown_seconds", 1.0)),
             extra_server_args=list(data.get("extra_server_args", [])),
@@ -575,6 +576,8 @@ def build_openai_server_command(
             engine_args.extend(["--ple-gguf", str(ple)])
         if "--max-context" not in extra and "--max-ctx" not in extra:
             engine_args.extend(["--max-context", str(ctx_size)])
+        if "--usage-profile" not in extra:
+            engine_args.extend(["--usage-profile", "off"])
         engine_args.extend(extra)
 
         model_name = model_path.stem.lower()
@@ -717,66 +720,82 @@ def run_openai_session_suite(
     )
 
     merged_extra = [*suite.extra_server_args, *(extra_server_args or [])]
+    reps = max(1, int(suite.repetitions))
+    rep_results: list[dict[str, Any]] = []
     try:
         with TelemetryMonitor(interval_s=0.5) as monitor:
-            if base_url_override:
-                session_res = execute_openai_session(
-                    base_url=base_url_override,
-                    model=model_override or model_path.stem,
-                    suite=suite,
-                )
-            else:
-                with managed_openai_server(
-                    artifact=artifact,
-                    model_path=model_path,
-                    hardware=hardware,
-                    ctx_size=suite.ctx_size,
-                    extra_server_args=merged_extra,
-                ) as (base_url, model_name):
-                    session_res = execute_openai_session(
-                        base_url=base_url,
-                        model=model_override or model_name,
+            for rep_idx in range(1, reps + 1):
+                if rep_idx > 1 and suite.cooldown_seconds > 0:
+                    time.sleep(suite.cooldown_seconds)
+                if reps > 1:
+                    print(f"--- Repetition {rep_idx}/{reps} ({suite.name}) ---", flush=True)
+                if base_url_override:
+                    sess = execute_openai_session(
+                        base_url=base_url_override,
+                        model=model_override or model_path.stem,
                         suite=suite,
                     )
+                else:
+                    with managed_openai_server(
+                        artifact=artifact,
+                        model_path=model_path,
+                        hardware=hardware,
+                        ctx_size=suite.ctx_size,
+                        extra_server_args=merged_extra,
+                    ) as (base_url, model_name):
+                        sess = execute_openai_session(
+                            base_url=base_url,
+                            model=model_override or model_name,
+                            suite=suite,
+                        )
+                rep_results.append(sess)
+
+        pp_stats = summarize([float(r["overall_prefill_tps"]) for r in rep_results])
+        tg_stats = summarize([float(r["overall_decode_tps"]) for r in rep_results])
+        tot_stats = summarize([float(r["wall_s"]) for r in rep_results])
+        ttft_mean = round(sum(float(r["mean_ttft_ms"]) for r in rep_results) / len(rep_results), 1)
+        cache_mean = round(sum(float(r["cache_hit_ratio"]) for r in rep_results) / len(rep_results), 4)
+        last_res = rep_results[-1]
 
         store.save_workload_result(
             run_id=run_id,
             workload_name=suite.name,
             weight=1.0,
-            prompt_tokens=int(session_res["total_new_prompt_tokens"]),
-            output_tokens=int(session_res["total_completion_tokens"]),
-            prefill_tps_mean=float(session_res["overall_prefill_tps"]),
-            prefill_tps_stdev=0.0,
-            decode_tps_mean=float(session_res["overall_decode_tps"]),
-            decode_tps_stdev=0.0,
-            total_time_s_mean=float(session_res["wall_s"]),
-            raw_samples=session_res["turn_details"],
+            prompt_tokens=int(last_res["total_new_prompt_tokens"]),
+            output_tokens=int(last_res["total_completion_tokens"]),
+            prefill_tps_mean=pp_stats.mean,
+            prefill_tps_stdev=pp_stats.stdev,
+            decode_tps_mean=tg_stats.mean,
+            decode_tps_stdev=tg_stats.stdev,
+            total_time_s_mean=tot_stats.mean,
+            raw_samples=rep_results,
         )
 
         summary = {
             "run_id": run_id,
             "suite_name": suite.name,
             "mode": "openai_session",
-            "weighted_decode_tps": session_res["overall_decode_tps"],
-            "weighted_prefill_tps": session_res["overall_prefill_tps"],
-            "weighted_total_time_s": session_res["wall_s"],
-            "mean_ttft_ms": session_res["mean_ttft_ms"],
-            "cache_hit_ratio": session_res["cache_hit_ratio"],
-            "turns": session_res["turns"],
-            "max_prompt_tokens": session_res["max_prompt_tokens"],
-            "total_completion_tokens": session_res["total_completion_tokens"],
-            "total_tool_calls": session_res["total_tool_calls"],
-            "final_test_status": session_res["final_test_status"],
+            "repetitions": reps,
+            "weighted_decode_tps": round(tg_stats.mean, 2),
+            "weighted_prefill_tps": round(pp_stats.mean, 2),
+            "weighted_total_time_s": round(tot_stats.mean, 3),
+            "mean_ttft_ms": ttft_mean,
+            "cache_hit_ratio": cache_mean,
+            "turns": last_res["turns"],
+            "max_prompt_tokens": max(int(r["max_prompt_tokens"]) for r in rep_results),
+            "total_completion_tokens": last_res["total_completion_tokens"],
+            "total_tool_calls": last_res["total_tool_calls"],
+            "final_test_status": last_res["final_test_status"],
             "runtime_telemetry": monitor.summary,
             "workloads": [
                 {
                     "workload": suite.name,
                     "weight": 1.0,
-                    "prompt_tokens": session_res["total_new_prompt_tokens"],
-                    "output_tokens": session_res["total_completion_tokens"],
-                    "prefill_tps": {"mean": session_res["overall_prefill_tps"]},
-                    "decode_tps": {"mean": session_res["overall_decode_tps"]},
-                    "total_time_s": {"mean": session_res["wall_s"]},
+                    "prompt_tokens": last_res["total_new_prompt_tokens"],
+                    "output_tokens": last_res["total_completion_tokens"],
+                    "prefill_tps": pp_stats.to_dict(),
+                    "decode_tps": tg_stats.to_dict(),
+                    "total_time_s": tot_stats.to_dict(),
                 }
             ],
         }
