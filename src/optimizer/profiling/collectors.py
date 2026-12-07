@@ -320,17 +320,14 @@ def collect_profile(
                 if s_run.returncode == 0:
                     kernels, memcpys, api_ops = parse_nsys_csv_reports(s_run.stdout)
                     osrt_ops: list[KernelHotspot] = []
+                    sqlite_file = rep_file.with_suffix(".sqlite")
+                    osrt_cmd = [nsys_bin, "stats", "--report", "osrt_sum", "--format", "csv"]
+                    if sqlite_file.exists():
+                        osrt_cmd.append(str(sqlite_file))
+                    else:
+                        osrt_cmd.extend(["--force-export=true", str(rep_file)])
                     o_run = subprocess.run(
-                        [
-                            nsys_bin,
-                            "stats",
-                            "--report",
-                            "osrt_sum",
-                            "--format",
-                            "csv",
-                            "--force-export=false",
-                            str(rep_file),
-                        ],
+                        osrt_cmd,
                         env=env,
                         capture_output=True,
                         text=True,
