@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -304,7 +305,9 @@ def collect_profile(
                 str(prefix),
                 *bench_cmd,
             ]
+            t0 = time.perf_counter()
             p_run = subprocess.run(prof_cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+            wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if p_run.returncode == 0 and rep_file.exists():
                 stats_cmd = [
                     nsys_bin,
@@ -393,6 +396,7 @@ def collect_profile(
                         cuda_api_ops=api_ops[:10],
                         osrt_ops=osrt_ops,
                         cpu_hotspots=cpu_hotspots,
+                        wall_time_ms=wall_ms,
                         bottleneck_tags=tags,
                         bottleneck_summary=summary,
                         notes=notes,

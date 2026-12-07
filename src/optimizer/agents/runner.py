@@ -158,6 +158,25 @@ def build_agent_command(
             ]
         )
         return cmd
+    if name == "agy":
+        cmd = [
+            "agy",
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--output-format",
+            "text",
+        ]
+        if custom_cmd:
+            stripped = custom_cmd.strip()
+            if stripped.startswith("-"):
+                cmd.extend(shlex.split(stripped))
+            else:
+                cmd.extend(["--model", stripped])
+        if reasoning_effort:
+            cmd.extend(["--effort", reasoning_effort])
+        cmd.extend(["--mode", "plan" if read_only else "auto"])
+        cmd.extend(["-p", prompt])
+        return cmd
     if name == "claude":
         return ["claude", "-p", prompt]
     if name == "opencode":
@@ -171,7 +190,7 @@ def build_agent_command(
             prompt=prompt,
         )
         return shlex.split(formatted)
-    raise ValueError(f"Unsupported agent '{agent}'. Choose from: codex, claude, opencode, custom.")
+    raise ValueError(f"Unsupported agent '{agent}'. Choose from: codex, agy, claude, opencode, custom.")
 
 
 def run_coding_agent(

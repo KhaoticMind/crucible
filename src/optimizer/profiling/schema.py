@@ -34,6 +34,7 @@ class ProfileReport:
     cuda_api_ops: list[KernelHotspot] = field(default_factory=list)
     osrt_ops: list[KernelHotspot] = field(default_factory=list)
     cpu_hotspots: list[KernelHotspot] = field(default_factory=list)
+    wall_time_ms: float | None = None
     bottleneck_tags: list[str] = field(default_factory=list)
     bottleneck_summary: str = ""
     notes: str = ""
@@ -54,6 +55,7 @@ class ProfileReport:
             "cuda_api_ops": [a.to_dict() for a in self.cuda_api_ops],
             "osrt_ops": [o.to_dict() for o in self.osrt_ops],
             "cpu_hotspots": [c.to_dict() for c in self.cpu_hotspots],
+            "wall_time_ms": self.wall_time_ms,
             "bottleneck_tags": list(self.bottleneck_tags),
             "bottleneck_summary": self.bottleneck_summary,
             "notes": self.notes,
@@ -71,6 +73,15 @@ class ProfileReport:
             "memcpy_ops": [m.to_dict() for m in self.memcpy_ops[:5]],
             "cuda_api_ops": [a.to_dict() for a in self.cuda_api_ops[:5]],
         }
+        if self.wall_time_ms is not None and self.wall_time_ms > 0:
+            gpu_kern_ms = round(sum(k.total_time_ms for k in self.top_kernels), 1)
+            pcie_ms = round(sum(m.total_time_ms for m in self.memcpy_ops), 1)
+            out["time_breakdown_ms"] = {
+                "wall_time_ms": round(self.wall_time_ms, 1),
+                "top_gpu_kernels_ms": gpu_kern_ms,
+                "gpu_memcpy_ms": pcie_ms,
+                "gpu_active_share_pct": round(min(100.0, ((gpu_kern_ms + pcie_ms) / self.wall_time_ms) * 100.0), 1),
+            }
         if self.osrt_ops:
             out["osrt_ops"] = [o.to_dict() for o in self.osrt_ops[:6]]
         if self.cpu_hotspots:
@@ -94,6 +105,7 @@ class ProfileReport:
             cuda_api_ops=[KernelHotspot(**a) for a in data.get("cuda_api_ops", [])],
             osrt_ops=[KernelHotspot(**o) for o in data.get("osrt_ops", [])],
             cpu_hotspots=[KernelHotspot(**c) for c in data.get("cpu_hotspots", [])],
+            wall_time_ms=data.get("wall_time_ms"),
             bottleneck_tags=list(data.get("bottleneck_tags", [])),
             bottleneck_summary=str(data.get("bottleneck_summary", "")),
             notes=str(data.get("notes", "")),

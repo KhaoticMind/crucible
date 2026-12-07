@@ -65,7 +65,49 @@ def _compact_hw(hardware: HardwareProfile) -> dict[str, Any]:
             "pcie_d2h_gbps": hardware.interconnect.pcie_d2h_gbps,
             "transfer_latency_us": hardware.interconnect.transfer_latency_us,
         },
+        "bandwidth_ratios": _compute_bandwidth_ratios(hardware),
         "recommended_backend": hardware.recommended_backend(),
+    }
+
+
+def _compute_bandwidth_ratios(hardware: HardwareProfile) -> dict[str, float]:
+    primary = hardware.primary_gpu()
+    vram_bw = primary.memory_bandwidth_gbps if primary else None
+    ram_bw = hardware.cpu.memory_bandwidth_gbps
+    pcie_bw = hardware.interconnect.pcie_h2d_gbps
+    ratios: dict[str, float] = {}
+    if vram_bw and ram_bw and ram_bw > 0:
+        ratios["vram_to_ram_bw"] = round(vram_bw / ram_bw, 2)
+    if ram_bw and pcie_bw and pcie_bw > 0:
+        ratios["ram_to_pcie_h2d_bw"] = round(ram_bw / pcie_bw, 2)
+    if vram_bw and pcie_bw and pcie_bw > 0:
+        ratios["vram_to_pcie_h2d_bw"] = round(vram_bw / pcie_bw, 2)
+    return ratios
+
+
+def _compute_phase_time_shares(baseline_summary: dict[str, Any]) -> dict[str, Any] | None:
+    """Estimate weighted prefill vs decode wall-time shares from baseline workloads (Amdahl budget)."""
+    workloads = baseline_summary.get("workloads")
+    if not isinstance(workloads, list) or not workloads:
+        return None
+    w_prefill_s = 0.0
+    w_decode_s = 0.0
+    for wl in workloads:
+        w = float(wl.get("weight", 1.0) or 1.0)
+        pp_tok = wl.get("prompt_tokens")
+        tg_tok = wl.get("output_tokens")
+        pp_tps = (wl.get("prefill_tps") or {}).get("mean") if isinstance(wl.get("prefill_tps"), dict) else None
+        tg_tps = (wl.get("decode_tps") or {}).get("mean") if isinstance(wl.get("decode_tps"), dict) else None
+        if pp_tok and pp_tps and pp_tps > 0:
+            w_prefill_s += w * (float(pp_tok) / float(pp_tps))
+        if tg_tok and tg_tps and tg_tps > 0:
+            w_decode_s += w * (float(tg_tok) / float(tg_tps))
+    total = w_prefill_s + w_decode_s
+    if total <= 0:
+        return None
+    return {
+        "weighted_prefill_time_share_pct": round((w_prefill_s / total) * 100.0, 1),
+        "weighted_decode_time_share_pct": round((w_decode_s / total) * 100.0, 1),
     }
 
 
@@ -157,10 +199,14 @@ def build_researcher_prompt(
         )
 
     prof_payload = profile_evidence or {"note": "Nenhum profiling coletado ainda; execute `./optimizer profile`."}
+    enriched_base = dict(baseline_summary)
+    phase_shares = _compute_phase_time_shares(baseline_summary)
+    if phase_shares and "amdahl_phase_shares" not in enriched_base:
+        enriched_base["amdahl_phase_shares"] = phase_shares
     return template.format(
         engine_name=engine_name,
         hardware_summary=json.dumps(_compact_hw(hardware), indent=2),
-        baseline_summary=json.dumps(baseline_summary, indent=2),
+        baseline_summary=json.dumps(enriched_base, indent=2),
         profile_summary=json.dumps(prof_payload, indent=2),
         history_summary=_format_history(history),
     )

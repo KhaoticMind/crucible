@@ -340,13 +340,12 @@ def run_optimization_loop(
         )
 
         # Inject active build target sources so the Researcher only edits code compiled into the target
-        base_build_row = (
-            store.get_build(int(baseline_run["build_id"]))
-            if baseline_run.get("build_id")
-            else None
-        )
+        base_build_dir = baseline_run.get("build_dir")
+        if not base_build_dir:
+            base_build_row = store.get_latest_build(engine_name, hardware.fingerprint())
+            base_build_dir = base_build_row.get("build_dir") if base_build_row else None
         compiled_sources = discover_compiled_sources(
-            Path(base_build_row["build_dir"]) if base_build_row and base_build_row.get("build_dir") else None,
+            Path(base_build_dir) if base_build_dir else None,
             repo_path,
         )
         enriched_baseline_summary = dict(baseline_run["summary"])

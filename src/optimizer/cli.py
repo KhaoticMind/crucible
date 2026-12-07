@@ -912,7 +912,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ag.add_argument(
         "--agent",
         required=True,
-        choices=["codex", "claude", "opencode", "custom"],
+        choices=["codex", "agy", "claude", "opencode", "custom"],
         help="Coding agent CLI to invoke.",
     )
     p_ag.add_argument("--cmd", default=None, help="Command template for --agent custom ({worktree}, {prompt_file}).")
@@ -957,14 +957,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument(
         "--agent",
         required=True,
-        choices=["codex", "claude", "opencode", "custom"],
+        choices=["codex", "agy", "claude", "opencode", "custom"],
         help="Coding agent CLI used for implementation (and research by default).",
     )
     p_opt.add_argument("--cmd", default=None, help="Command template when --agent custom is used.")
     p_opt.add_argument(
         "--researcher-agent",
         default=None,
-        choices=["codex", "claude", "opencode", "custom"],
+        choices=["codex", "agy", "claude", "opencode", "custom"],
         help="Optional separate agent CLI for hypothesis generation.",
     )
     p_opt.add_argument("--researcher-cmd", default=None, help="Command template for --researcher-agent custom.")
@@ -1076,7 +1076,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tune.add_argument("--engine", required=True, help="Registered engine name.")
     p_tune.add_argument("--model", required=True, help="Path to GGUF model file.")
     p_tune.add_argument("--config", default="configs/agentic_workloads.toml", help="Workload suite TOML/JSON file.")
-    p_tune.add_argument("--agent", required=True, choices=["codex", "claude", "opencode", "custom"])
+    p_tune.add_argument("--agent", required=True, choices=["codex", "agy", "claude", "opencode", "custom"])
     p_tune.add_argument("--cmd", default=None, help="Command template when --agent custom is used.")
     p_tune.add_argument("--max-trials", type=int, default=5, help="Max runtime flag sets to test (default: 5).")
     p_tune.add_argument("--min-speedup", type=_parse_min_speedup, default="auto", help="'auto' or float threshold.")
