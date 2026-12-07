@@ -1,192 +1,221 @@
-# Inference Optimizer Harness (Fase 1 — MVP)
+# Inference Optimizer Harness
 
-Harness portável (zero dependências externas em Python 3.11+) para **descoberta de hardware** e **baselines reproduzíveis** de engines de inferência LLM (`llama.cpp` e forks compatíveis), projetado para ser migrado facilmente entre diferentes CPUs, GPUs e sistemas operacionais (Linux, macOS, Windows/WSL2).
+Harness autônomo e portável (**zero dependências Python externas**, apenas biblioteca padrão do Python 3.11+) para **descoberta de hardware**, **benchmarks reproduzíveis**, **autotuning agêntico de runtime** e **otimização autônoma de código** em engines de inferência LLM (`llama.cpp`, `ik_llama.cpp`, `strata`, `vllm` e engines customizadas).
 
-## Estrutura
+Projetado para ser migrado entre máquinas diferentes (Linux, macOS, Windows/WSL2; CPUs Intel/AMD/ARM; GPUs NVIDIA, AMD, Apple Silicon, Vulkan ou CPU-only), mantendo builds, perfis de hardware e históricos isolados por `hardware_fingerprint` e por modelo em SQLite (`workspace/experiments.db`).
 
-```text
-engine_harness/
-├── optimizer                    # Launcher CLI direto (sem precisar de pip install)
-├── pyproject.toml
-├── configs/
-│   ├── workloads.toml           # Suíte de workloads para baseline
-│   └── optimization.toml        # Configurações gerais do harness
-├── benchmarks/micro/
-│   ├── cpu_mem_bw.cpp           # Microbenchmark portável C++17 (STREAM Triad RAM GB/s)
-│   └── cuda_mem_bw.cu           # Microbenchmark CUDA (VRAM GB/s, PCIe H2D/D2H, latência)
-├── src/optimizer/
-│   ├── hardware/                # Probes Linux/macOS/Windows, microbenchmarks e telemetria
-│   ├── adapters/                # Interface EngineAdapter + LlamaCppAdapter
-│   ├── evaluation/              # Runner reproduzível + estatísticas + score geométrico
-│   ├── storage/                 # Persistência SQLite (workspace/experiments.db)
-│   └── cli.py                   # Interface CLI
-└── tests/                       # Testes unitários (unittest)
-```
+> **Quer modificar ou estender o código do harness?** Consulte [CONTRIBUTE.md](CONTRIBUTE.md).  
+> **É um agente autônomo?** Comece por [AGENTS.md](AGENTS.md).
 
-## Uso Rápido
+---
 
-### 1. Descobrir hardware (e medir banda real de RAM/VRAM/PCIe)
+## Pré-requisitos
+
+- **Python 3.11+** (sem necessidade de `pip install` ou virtualenv)
+- **Git** e toolchain nativa da engine alvo (`cmake`, `ninja` ou `make`, compilador C++17/C++20 e, para NVIDIA, CUDA Toolkit / `nvcc`)
+- *(Opcional)* **Agente de código** instalado no `PATH` para `autotune` / `optimize`: `codex`, `claude`, `opencode` ou comando customizado (`--agent-cmd`)
+- *(Opcional)* **Profilers**: NVIDIA Nsight Systems (`nsys`) ou Linux `perf`
+
+---
+
+## Início Rápido
+
+### 1. Descobrir hardware e medir banda real (RAM, VRAM, PCIe, latência)
 
 ```bash
 ./optimizer discover-hardware --measure
 ```
 
-Gera `workspace/hardware_profile.json` e salva o snapshot em `workspace/experiments.db` com um `fingerprint` único da máquina. Ao migrar o repositório para outra máquina (ex.: Ryzen 7 5700X + RTX 5060 Ti), basta rodar esse comando novamente.
+Gera `workspace/hardware_profile.json` e registra o snapshot no SQLite com um `fingerprint` único da máquina. Ao migrar para outra máquina, rode este comando primeiro.
 
-### 2. Registrar e compilar o `llama.cpp`
+### 2. Registrar e compilar uma engine alvo
+
+Mantenha o repositório da engine **fora** desta árvore (ex.: `/tmp/llama.cpp` ou `/tmp/strata`):
 
 ```bash
-./optimizer register-engine --type llama_cpp --path /caminho/para/llama.cpp
+# Exemplo: llama.cpp
+./optimizer register-engine --type llama_cpp --path /tmp/llama.cpp
 ./optimizer build-engine --engine llama_cpp --backend auto
+
+# Exemplo: Strata (compila strata-q4-lite ou strata com arquitetura CUDA automática)
+./optimizer register-engine --type strata --path /tmp/strata
+./optimizer build-engine --engine strata --backend auto
 ```
 
-O `--backend auto` detecta automaticamente o melhor backend (`cuda`, `metal`, `rocm`, `vulkan` ou `cpu`), localiza o `nvcc` mesmo fora do `PATH` padrão (ex.: `/usr/local/cuda/bin`) e configura a arquitetura CUDA (`CMAKE_CUDA_ARCHITECTURES`) conforme a GPU medida.
+O `--backend auto` detecta o melhor backend disponível (`cuda`, `metal`, `rocm`, `vulkan`, `cpu`), encontra `nvcc` mesmo fora do `PATH` padrão e configura a arquitetura de GPU diretamente a partir do `hardware_profile.json`.
 
 ### 3. Executar baseline reproduzível
 
 ```bash
+# Suíte padrão (prefill/decode em múltiplos tamanhos de contexto)
 ./optimizer baseline \
     --engine llama_cpp \
     --model /caminho/para/modelo.gguf \
     --config configs/workloads.toml
-```
 
-Também é possível rodar contra um binário `llama-bench` já compilado:
-
-```bash
+# Suíte agêntica multi-turno (prefix caching, tool-calling, coding, raciocínio via server)
 ./optimizer baseline \
     --engine llama_cpp \
     --model /caminho/para/modelo.gguf \
-    --bench-bin /caminho/para/llama-bench
+    --config configs/agentic_workloads.toml
 ```
 
-### 4. Consultar histórico de execuções
+Cada execução coleta automaticamente telemetria ao vivo de GPU/VRAM (`TelemetryMonitor`: pico de VRAM, VRAM livre mínima, utilização média de GPU, temperatura e potência) e persiste estatísticas no SQLite.
+
+### 4. Consultar resultados
 
 ```bash
 ./optimizer leaderboard
 ```
 
-## Fase 2 — Experimentos Isolados (Git Worktrees + Agentes + SQLite FTS5)
+---
+
+## Fluxos de Otimização
+
+### Autotuning Agêntico de Runtime (sem recompilar)
+
+Descobre combinações ótimas de flags de execução lendo o `--help` / parser de CLI da engine, o `hardware_profile.json`, a telemetria de VRAM/GPU dos testes anteriores e (opcionalmente) busca na web:
 
 ```bash
-# 1. Propor hipótese e criar worktree Git isolada em workspace/worktrees/exp_0001
-./optimizer propose-experiment \
-    --engine llama_cpp \
-    --hypothesis "Habilitar Flash Attention reduz tráfego de KV cache em contextos longos" \
-    --change "Ativar flash attention padrão no caminho CUDA" \
-    --class A_equivalent \
-    --scope ggml-cuda
-
-# 2. (Opcional) Invocar agente de código (codex, claude, opencode ou custom) dentro da worktree
-./optimizer run-agent --exp exp_0001 --agent codex --dry-run
-
-# 3. Compilar worktree, validar corretude, rodar benchmark pareado e decidir aceitar/rejeitar
-./optimizer evaluate-experiment \
-    --exp exp_0001 \
-    --model /caminho/para/modelo.gguf
-
-# 4. Consultar memória experimental (SQLite FTS5)
-./optimizer history --query "flash attention"
-
-# 5. Limpar worktree após avaliação (diff e resultados permanecem no SQLite)
-./optimizer cleanup-worktree --exp exp_0001
-```
-
-## Fase 3 — Loop Autônomo de Otimização
-
-```bash
-# Executar ciclo autônomo dentro de orçamento (pesquisa -> worktree -> edição -> build/repair -> validação -> benchmark)
-./optimizer optimize \
-    --engine llama_cpp \
-    --model /caminho/para/modelo.gguf \
-    --agent codex \
-    --max-experiments 10 \
-    --max-hours 2.0
-
-# Exportar o patch cumulativo da melhor versão aceita
-./optimizer export-best --engine llama_cpp --output best.patch
-```
-
-## Fase 4 — Profiling Automático de CPU/GPU
-
-```bash
-# Coletar hotspots de kernels CUDA (nsys), CPU (perf) ou fallback portável
-# Os hotspots são salvos no SQLite e injetados automaticamente no prompt do Researcher na Fase 3
-./optimizer profile \
-    --engine llama_cpp \
-    --model /caminho/para/modelo.gguf \
-    --profiler auto
-```
-
-## Fase 5 — Busca em Árvore (Beam Search + Bandit + Crossover)
-
-```bash
-# Otimização com Beam Search (população elite + UCB1 por categoria + crossover automático)
-./optimizer optimize \
-    --engine llama_cpp \
-    --model /caminho/para/modelo.gguf \
-    --agent codex \
-    --strategy beam \
-    --beam-width 3 \
-    --max-experiments 10
-
-# Visualizar o DAG de experimentos com scores e status
-./optimizer tree --engine llama_cpp
-
-# Combinar manualmente dois patches independentes aceitos
-./optimizer combine-experiments --exp-a exp_0001 --exp-b exp_0002 --model /caminho/para/modelo.gguf
-```
-
-## Benchmarks Agênticos Isolados + Limiar Adaptativo + Validação de Qualidade
-
-```bash
-# Baseline multi-turno isolado (prefix caching, tool-calling, coding, raciocínio via llama-server)
-./optimizer baseline \
-    --engine llama_cpp \
-    --model /caminho/para/modelo.gguf \
-    --config configs/agentic_workloads.toml
-
-# Otimização usando a suíte agêntica e limiar de speedup adaptativo estatístico (--min-speedup auto)
-./optimizer optimize \
-    --engine llama_cpp \
-    --model /caminho/para/modelo.gguf \
-    --config configs/agentic_workloads.toml \
-    --agent codex \
-    --min-speedup auto \
-    --max-experiments 5
-
-# Validar qualidade cognitiva e detectar degeneração (tool JSON, coding, matemática, QA, perplexidade)
-./optimizer validate-quality \
-    --engine llama_cpp \
-    --model /caminho/para/modelo.gguf
-
-# Autotune agêntico de flags de execução (estágio B1, sem recompilar)
 ./optimizer autotune \
     --engine llama_cpp \
     --model /caminho/para/modelo.gguf \
     --config configs/agentic_workloads.toml \
     --agent codex \
     --web-search \
-    --max-trials 5
+    --max-trials 5 \
+    --min-speedup auto
 ```
 
-## Fase 6 — Múltiplas Engines (`llama_cpp`, `ik_llama_cpp`, `strata`, `vllm`, `custom`)
+- `--min-speedup auto`: calcula limiar estatístico adaptativo (baseado na variância medida do baseline, evitando aceitar ruído ou descartar ganhos reais).
+- `--web-search`: habilita busca na web no agente (ex.: `codex --search exec`).
+- Em suítes agênticas com `llama-server`, roda validação cognitiva automática antes de aceitar uma configuração.
+
+### Profiling Automático de CPU/GPU
+
+Coleta hotspots reais de kernels CUDA (`nsys`: `cuda_gpu_kern_sum`, `cuda_gpu_mem_time_sum`, `cuda_api_sum`), CPU (`perf`) ou fallback portável, e injeta o diagnóstico no prompt do agente pesquisador:
 
 ```bash
-# Registrar engines adicionais (Strata, vLLM ou engine custom via custom_engine.toml)
-./optimizer register-engine --type strata --path /caminho/para/strata
-./optimizer register-engine --type vllm --path /caminho/para/vllm
-./optimizer register-engine --type custom --path /caminho/para/minha-engine --name custom_moe
+./optimizer profile \
+    --engine llama_cpp \
+    --model /caminho/para/modelo.gguf \
+    --profiler auto
+```
 
-# Comparar melhores resultados lado a lado entre engines no mesmo hardware/modelo
-./optimizer compare-engines --suite agentic_v1
+### Loop Autônomo de Otimização de Código (Linear ou Beam Search)
 
-# Exportar o melhor patch filtrado por modelo específico
+Executa ciclos completos de **pesquisa → hipótese → worktree Git isolada → edição → build (+ auto-reparo de build/crash) → validação de corretude → benchmark pareado → decisão**:
+
+```bash
+# Estratégia Beam Search (população elite + bandit UCB1 por categoria + crossover automático)
+./optimizer optimize \
+    --engine llama_cpp \
+    --model /caminho/para/modelo.gguf \
+    --config configs/agentic_workloads.toml \
+    --agent codex \
+    --strategy beam \
+    --beam-width 3 \
+    --min-speedup auto \
+    --max-experiments 10 \
+    --max-hours 2.0
+```
+
+Após a rodada, visualize a árvore de experimentos ou exporte o patch cumulativo vencedor (filtrado por modelo):
+
+```bash
+./optimizer tree --engine llama_cpp
 ./optimizer export-best --engine llama_cpp --model /caminho/para/modelo.gguf --output best.patch
 ```
 
-## Testes
+### Validação Cognitiva e de Degeneração
+
+Verifica qualidade funcional em tarefas de tool-calling JSON, coding, raciocínio matemático, QA e detecção de loops/degeneração:
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+./optimizer validate-quality \
+    --engine llama_cpp \
+    --model /caminho/para/modelo.gguf
 ```
+
+### Experimentos Manuais, Memória FTS5 e Crossover
+
+```bash
+# Criar experimento e worktree isolada
+./optimizer propose-experiment \
+    --engine llama_cpp \
+    --hypothesis "Reduzir tráfego de memória em MMVQ melhora decode" \
+    --change "Usar redução warp-first no kernel MMVQ" \
+    --class A_equivalent \
+    --scope ggml-cuda
+
+# Invocar agente na worktree
+./optimizer run-agent --exp exp_0001 --agent codex
+
+# Compilar, validar e avaliar contra o baseline
+./optimizer evaluate-experiment --exp exp_0001 --model /caminho/para/modelo.gguf
+
+# Combinar dois patches aceitos (crossover)
+./optimizer combine-experiments --exp-a exp_0001 --exp-b exp_0002 --model /caminho/para/modelo.gguf
+
+# Pesquisar histórico experimental (SQLite FTS5)
+./optimizer history --query "mmvq"
+
+# Remover worktree temporária (diff e métricas continuam no SQLite)
+./optimizer cleanup-worktree --exp exp_0001
+```
+
+---
+
+## Suporte Multi-Engine
+
+Engines suportadas nativamente via `--type`:
+
+| Tipo | Engine | Notas |
+|---|---|---|
+| `llama_cpp` | `llama.cpp` | CMake auto-backend, `llama-bench`, `llama-server`, `llama-cli` |
+| `ik_llama_cpp` | `ik_llama.cpp` | Fork compatível com detecção automática de targets |
+| `strata` | `Strata` | Suporta `strata-q4-lite` (`.strata`), `strata` CMake e Cargo |
+| `vllm` | `vLLM` | Benchmark via servidor/CLI vLLM |
+| `custom` | Qualquer engine | Configurável via `custom_engine.toml` no repositório alvo |
+
+Comparação lado a lado entre engines registradas no mesmo hardware:
+
+```bash
+./optimizer compare-engines
+./optimizer compare-engines --suite agentic_v1
+```
+
+---
+
+## Referência de Comandos CLI
+
+| Comando | Função |
+|---|---|
+| `discover-hardware` | Descobre CPU/GPU/RAM/toolchain e executa microbenchmarks (`--measure`) |
+| `register-engine` | Registra um repositório externo de engine alvo |
+| `build-engine` | Compila a engine registrada para o hardware atual |
+| `baseline` | Executa suíte de benchmark reproduzível com telemetria |
+| `autotune` | Otimização agêntica de flags de execução (sem recompilar) |
+| `profile` | Coleta hotspots de CPU/GPU (`nsys`, `perf`, fallback) |
+| `optimize` | Loop autônomo de otimização de código (`linear` ou `beam`) |
+| `validate-quality` | Valida qualidade cognitiva e ausência de degeneração |
+| `propose-experiment` | Registra hipótese e cria Git worktree isolada |
+| `run-agent` | Executa agente de código dentro da worktree de um experimento |
+| `evaluate-experiment` | Compila, valida e compara experimento contra o baseline |
+| `combine-experiments` | Combina patches de dois experimentos independentes (crossover) |
+| `export-best` | Exporta o patch cumulativo do melhor experimento aceito |
+| `leaderboard` | Exibe execuções e baselines registrados |
+| `compare-engines` | Compara os melhores resultados entre engines registradas |
+| `tree` | Exibe o DAG de experimentos com scores e status |
+| `history` | Consulta a memória experimental com busca full-text (FTS5) |
+| `cleanup-worktree` | Remove a Git worktree isolada de um experimento |
+
+---
+
+## Configurações e Artefatos
+
+- `configs/workloads.toml` — suíte padrão de prefill/decode (`default_phase1`)
+- `configs/agentic_workloads.toml` — suíte agêntica multi-turno isolada (`agentic_v1`)
+- `configs/optimization.toml` — parâmetros gerais do harness
+- `workspace/` *(ignorado pelo Git)* — `hardware_profile.json`, `experiments.db`, builds em `artifacts/` e worktrees temporárias
+- `models/` *(ignorado pelo Git)* — local sugerido para modelos `.gguf` / `.strata` baixados localmente

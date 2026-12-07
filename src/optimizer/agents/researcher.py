@@ -69,6 +69,71 @@ def _compact_hw(hardware: HardwareProfile) -> dict[str, Any]:
     }
 
 
+_SOURCE_EXTS = {".cu", ".cuh", ".cpp", ".cc", ".cxx", ".c", ".hip", ".metal", ".rs"}
+_NINJA_BUILD_RE = re.compile(r"^build\s+[^:]+:\s+\S+\s+(.+?)(?:\s*\||$)")
+
+
+def discover_compiled_sources(
+    build_dir: Path | None,
+    repo_path: Path,
+    max_files: int = 40,
+) -> list[str]:
+    """Extract repo-relative source files actually compiled in the active build target."""
+    if not build_dir or not build_dir.exists():
+        return []
+    repo = repo_path.resolve()
+    found: set[str] = set()
+
+    cc_file = build_dir / "compile_commands.json"
+    if cc_file.exists():
+        try:
+            entries = json.loads(cc_file.read_text(encoding="utf-8"))
+            for item in entries:
+                src = item.get("file")
+                if not src:
+                    continue
+                p = Path(src).resolve()
+                if p.suffix.lower() in _SOURCE_EXTS:
+                    try:
+                        found.add(str(p.relative_to(repo)))
+                    except ValueError:
+                        pass
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    ninja_file = build_dir / "build.ninja"
+    if not found and ninja_file.exists():
+        try:
+            for line in ninja_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.startswith("build "):
+                    continue
+                m = _NINJA_BUILD_RE.match(line)
+                if not m:
+                    continue
+                for tok in m.group(1).split():
+                    tok = tok.replace("$:", ":").replace("$ ", " ")
+                    p = Path(tok)
+                    if not p.is_absolute():
+                        p = (build_dir / p).resolve()
+                    if p.suffix.lower() in _SOURCE_EXTS:
+                        try:
+                            found.add(str(p.relative_to(repo)))
+                        except ValueError:
+                            pass
+        except OSError:
+            pass
+
+    def _rank(rel: str) -> tuple[int, str]:
+        low = rel.lower()
+        if low.endswith((".cu", ".hip", ".metal")):
+            return (0, rel)
+        if "kernel" in low or "moe" in low or "engine" in low:
+            return (1, rel)
+        return (2, rel)
+
+    return sorted(found, key=_rank)[:max_files]
+
+
 def build_researcher_prompt(
     engine_name: str,
     hardware: HardwareProfile,

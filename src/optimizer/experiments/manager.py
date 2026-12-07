@@ -22,6 +22,7 @@ from optimizer.sandbox import (
 )
 from optimizer.storage import ExperimentStore
 from optimizer.validation import CorrectnessResult, validate_llama_cli_equivalence
+from optimizer.validation.correctness import validate_strata_q4_equivalence
 
 
 def propose_experiment(
@@ -175,6 +176,8 @@ def evaluate_experiment(
     else:
         base_cli = (baseline_run.get("binaries") or {}).get("llama-cli")
         cand_cli = artifact.binaries.get("llama-cli")
+        base_q4 = (baseline_run.get("binaries") or {}).get("strata-q4-lite")
+        cand_q4 = artifact.binaries.get("strata-q4-lite")
         if base_cli and cand_cli and Path(base_cli).exists() and Path(cand_cli).exists():
             n_gpu_layers = _auto_gpu_layers(artifact.backend, model_path, hardware)
             correctness = validate_llama_cli_equivalence(
@@ -184,6 +187,14 @@ def evaluate_experiment(
                 optimization_class=exp["optimization_class"],
                 n_gpu_layers=n_gpu_layers,
             )
+        elif base_q4 and cand_q4 and Path(base_q4).exists() and Path(cand_q4).exists():
+            correctness = validate_strata_q4_equivalence(
+                baseline_bin=Path(base_q4),
+                candidate_bin=Path(cand_q4),
+                model_path=model_path,
+                optimization_class=exp["optimization_class"],
+                cuda_home=hardware.toolchain.cuda_home,
+            )
         else:
             correctness = CorrectnessResult(
                 passed=True,
@@ -191,7 +202,7 @@ def evaluate_experiment(
                 prompts_tested=0,
                 exact_matches=0,
                 similarity_mean=1.0,
-                reason="Skipped: llama-cli binary not available for baseline or candidate.",
+                reason="Skipped: validation binary not available for baseline or candidate.",
             )
 
     store.update_experiment(

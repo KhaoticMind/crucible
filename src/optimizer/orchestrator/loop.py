@@ -16,6 +16,7 @@ from optimizer.agents import (
     run_agentic_autotune,
     run_coding_agent,
 )
+from optimizer.agents.researcher import discover_compiled_sources
 from optimizer.config import WorkloadSuite, WorkspacePaths
 from optimizer.evaluation import AgenticSuite
 from optimizer.experiments import (
@@ -106,6 +107,9 @@ def _is_repairable_error(exc: Exception) -> bool:
         "llama-cli failed",
         "llama-server exited prematurely",
         "remote end closed connection",
+        "strata-q4-lite benchmark failed",
+        "strata-q4-lite correctness check failed",
+        "strata benchmark failed",
     )
     return any(m in msg for m in markers)
 
@@ -335,13 +339,29 @@ def run_optimization_loop(
             f"({strategy_note}, bandit_focus={recommended_category}{cooldown_note}, best_S={summary.best_score_s:.4f})"
         )
 
+        # Inject active build target sources so the Researcher only edits code compiled into the target
+        base_build_row = (
+            store.get_build(int(baseline_run["build_id"]))
+            if baseline_run.get("build_id")
+            else None
+        )
+        compiled_sources = discover_compiled_sources(
+            Path(base_build_row["build_dir"]) if base_build_row and base_build_row.get("build_dir") else None,
+            repo_path,
+        )
+        enriched_baseline_summary = dict(baseline_run["summary"])
+        if baseline_run.get("binaries"):
+            enriched_baseline_summary["target_binaries"] = sorted(baseline_run["binaries"].keys())
+        if compiled_sources:
+            enriched_baseline_summary["compiled_source_files"] = compiled_sources
+
         # 1. Propose hypothesis via Researcher agent
         try:
             if researcher_fn is not None:
                 proposal = researcher_fn(
                     engine_name=engine_name,
                     hardware=hardware,
-                    baseline_summary=baseline_run["summary"],
+                    baseline_summary=enriched_baseline_summary,
                     history=history,
                     profile_evidence=profile_evidence,
                     step=step,
@@ -352,7 +372,7 @@ def run_optimization_loop(
                     engine_name=engine_name,
                     repo_path=repo_path,
                     hardware=hardware,
-                    baseline_summary=baseline_run["summary"],
+                    baseline_summary=enriched_baseline_summary,
                     history=history,
                     prompt_dir=prompt_dir,
                     iteration_tag=f"step_{step:03d}",

@@ -80,19 +80,29 @@ _HELP_KEYWORDS = (
 )
 
 
-def capture_binary_help(binary_path: Path, max_chars: int = 12000) -> str:
+def capture_binary_help(
+    binary_path: Path,
+    max_chars: int = 12000,
+    env: dict[str, str] | None = None,
+) -> str:
     """Capture performance-relevant `--help` sections from an engine binary."""
     if not binary_path.exists():
-        return "(binary --help unavailable)"
+        return "(binary --help unavailable; inspect the engine CLI parser in the repository)"
     try:
         proc = subprocess.run(
             [str(binary_path), "--help"],
             capture_output=True,
             text=True,
             timeout=10.0,
+            env=env,
             check=False,
         )
         text = (proc.stdout or proc.stderr or "").strip()
+        if proc.returncode != 0 and len(text) < 200:
+            return (
+                f"(binary --help exited with code {proc.returncode}: {text!r}; "
+                "inspect the CLI argument parser in the engine repository directly)"
+            )
         if len(text) <= max_chars:
             return text
         lines = text.splitlines()
@@ -111,7 +121,7 @@ def capture_binary_help(binary_path: Path, max_chars: int = 12000) -> str:
         filtered = "\n".join(kept).strip()
         return (filtered or text)[:max_chars]
     except (OSError, subprocess.TimeoutExpired):
-        return "(binary --help unavailable)"
+        return "(binary --help unavailable; inspect the engine CLI parser in the repository)"
 
 
 def parse_runtime_config_json(text: str) -> ProposedRuntimeConfig:
@@ -254,9 +264,14 @@ def run_agentic_autotune(
             f"No matching baseline run found for suite='{suite.name}'. Run `./optimizer baseline` first."
         )
 
-    binary_name = "llama-server" if is_agentic else "llama-bench"
+    preferred_bins = (
+        ("llama-server", "strata-q4-lite", "strata-server", "strata")
+        if is_agentic
+        else ("llama-bench", "strata-q4-lite", "strata-bench", "strata")
+    )
+    binary_name = next((b for b in preferred_bins if b in artifact.binaries), next(iter(artifact.binaries), "engine"))
     bin_path = Path(artifact.binaries.get(binary_name, ""))
-    help_excerpt = capture_binary_help(bin_path)
+    help_excerpt = capture_binary_help(bin_path, env=build_agent_env(hardware))
 
     best_existing = store.get_best_runtime_config(
         artifact.engine_name, hardware.fingerprint(), suite.name, model_path.name

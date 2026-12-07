@@ -603,6 +603,19 @@ def cmd_profile(args: argparse.Namespace, paths: WorkspacePaths) -> int:
                 f"  {m.time_pct:5.1f}%  {m.total_time_ms:10.2f} ms  "
                 f"({m.instances} calls)  {m.name}"
             )
+    if report.osrt_ops:
+        print("\nOS Runtime / CPU Syscalls (osrt):")
+        for o in report.osrt_ops[:6]:
+            print(
+                f"  {o.time_pct:5.1f}%  {o.total_time_ms:10.2f} ms  "
+                f"({o.instances} calls)  {o.name}"
+            )
+    if report.cpu_hotspots:
+        print("\nCPU Hotspots (perf):")
+        for c in report.cpu_hotspots[:8]:
+            print(f"  {c.time_pct:5.1f}%  {c.name[:68]}")
+    if report.notes:
+        print(f"\nNote: {report.notes}")
     return 0
 
 

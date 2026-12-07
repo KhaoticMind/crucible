@@ -12,6 +12,7 @@ from pathlib import Path
 
 from optimizer.adapters.base import BuildArtifact
 from optimizer.adapters.llama_cpp import parse_llama_bench_json
+from optimizer.adapters.strata import _auto_find_ple_gguf, _deterministic_token_line
 from optimizer.evaluation.agentic import _auto_gpu_layers
 from optimizer.hardware.schema import HardwareProfile
 from optimizer.profiling.schema import (
@@ -31,6 +32,37 @@ def find_profiler_binary(name: str, hardware: HardwareProfile) -> str | None:
         if cand.exists():
             return str(cand)
     return None
+
+
+def _cpu_sampling_allowed() -> bool:
+    """Return True if Linux perf/nsys CPU sampling is permitted for the current user."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        return True
+    paranoid = Path("/proc/sys/kernel/perf_event_paranoid")
+    if paranoid.exists():
+        try:
+            return int(paranoid.read_text(encoding="utf-8").strip()) <= 2
+        except (OSError, ValueError):
+            return False
+    return True
+
+
+def parse_nsys_osrt_csv(csv_text: str, max_items: int = 10) -> list[KernelHotspot]:
+    """Parse `nsys stats --report osrt_sum --format csv` into OS runtime/syscall hotspots."""
+    _, _, ops = parse_nsys_csv_reports(csv_text)
+    result: list[KernelHotspot] = []
+    for op in ops[:max_items]:
+        result.append(
+            KernelHotspot(
+                name=op.name,
+                time_pct=op.time_pct,
+                total_time_ms=op.total_time_ms,
+                instances=op.instances,
+                avg_us=op.avg_us,
+                category="osrt_syscall",
+            )
+        )
+    return result
 
 
 def select_profiler(hardware: HardwareProfile, backend: str, requested: str = "auto") -> str:
@@ -183,9 +215,27 @@ def _llama_bench_profile_cmd(
     prompt_tokens: int,
     output_tokens: int,
 ) -> list[str]:
+    q4_bin = artifact.binaries.get("strata-q4-lite")
+    if q4_bin and Path(q4_bin).exists() and "llama-bench" not in artifact.binaries:
+        cmd = [q4_bin, "--model", str(model_path)]
+        ple = _auto_find_ple_gguf(model_path)
+        if ple is not None:
+            cmd.extend(["--ple-gguf", str(ple)])
+        cmd.extend(
+            [
+                "--ids",
+                _deterministic_token_line(prompt_tokens, seed_offset=0),
+                "--gen",
+                str(output_tokens),
+                "--max-ctx",
+                str(max(8192, prompt_tokens + output_tokens + 256)),
+            ]
+        )
+        return cmd
+
     bench_bin = artifact.binaries.get("llama-bench")
     if not bench_bin or not Path(bench_bin).exists():
-        raise FileNotFoundError(f"llama-bench binary not found: {bench_bin}")
+        raise FileNotFoundError(f"Benchmark binary not found in artifact: {artifact.binaries}")
     ngl = _auto_gpu_layers(artifact.backend, model_path, hardware)
     threads = str(hardware.cpu.physical_cores or hardware.cpu.logical_cores)
     cmd = [
@@ -239,12 +289,16 @@ def collect_profile(
             env = os.environ.copy()
             if hardware.toolchain.cuda_home:
                 cuda_bin = str(Path(hardware.toolchain.cuda_home) / "bin")
+                cuda_lib = str(Path(hardware.toolchain.cuda_home) / "lib64")
                 env["PATH"] = cuda_bin + os.pathsep + env.get("PATH", "")
+                env["LD_LIBRARY_PATH"] = cuda_lib + os.pathsep + env.get("LD_LIBRARY_PATH", "")
 
+            cpu_sample = _cpu_sampling_allowed()
             prof_cmd = [
                 nsys_bin,
                 "profile",
-                "--trace=cuda",
+                "--trace=cuda,osrt",
+                f"--sample={'cpu' if cpu_sample else 'none'}",
                 "--force-overwrite=true",
                 "-o",
                 str(prefix),
@@ -265,7 +319,68 @@ def collect_profile(
                 s_run = subprocess.run(stats_cmd, env=env, capture_output=True, text=True, timeout=120.0, check=False)
                 if s_run.returncode == 0:
                     kernels, memcpys, api_ops = parse_nsys_csv_reports(s_run.stdout)
+                    osrt_ops: list[KernelHotspot] = []
+                    o_run = subprocess.run(
+                        [
+                            nsys_bin,
+                            "stats",
+                            "--report",
+                            "osrt_sum",
+                            "--format",
+                            "csv",
+                            "--force-export=false",
+                            str(rep_file),
+                        ],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=60.0,
+                        check=False,
+                    )
+                    if o_run.returncode == 0:
+                        osrt_ops = parse_nsys_osrt_csv(o_run.stdout, max_items=10)
+
+                    # Optional companion CPU hotspots via Linux perf when available & permitted
+                    cpu_hotspots: list[KernelHotspot] = []
+                    perf_bin = find_profiler_binary("perf", hardware) if cpu_sample else None
+                    if perf_bin and hardware.os.system == "Linux":
+                        perf_data = profiles_dir / f"{artifact.engine_name}_{tag}_{stamp}.perf.data"
+                        pr = subprocess.run(
+                            [perf_bin, "record", "-F", "99", "-o", str(perf_data), "--", *bench_cmd],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout,
+                            check=False,
+                        )
+                        if pr.returncode == 0 and perf_data.exists():
+                            ps = subprocess.run(
+                                [perf_bin, "report", "--stdio", "--no-children", "-i", str(perf_data)],
+                                capture_output=True,
+                                text=True,
+                                timeout=60.0,
+                                check=False,
+                            )
+                            if ps.returncode == 0:
+                                cpu_hotspots = parse_perf_report_stdio(ps.stdout, max_symbols=12)
+
                     tags, summary = classify_bottlenecks(kernels, memcpys)
+                    io_ops = [
+                        o for o in osrt_ops[:5]
+                        if any(k in o.name.lower() for k in ("read", "pread", "futex", "cond_wait", "poll"))
+                    ]
+                    if io_ops and io_ops[0].total_time_ms >= 100.0:
+                        if "os_io_or_sync_overhead" not in tags:
+                            tags.append("os_io_or_sync_overhead")
+                        summary = (
+                            f"{summary} OS/CPU runtime top wait: {io_ops[0].name} "
+                            f"({io_ops[0].total_time_ms:.1f} ms, {io_ops[0].instances} calls)."
+                        ).strip()
+                    notes = (
+                        "CPU sampling enabled (perf_event_paranoid<=2)."
+                        if cpu_sample
+                        else "CUDA + OS runtime (osrt) collected; CPU hardware sampling disabled by perf_event_paranoid>2."
+                    )
                     return ProfileReport(
                         profiler="nsys",
                         engine_name=artifact.engine_name,
@@ -279,8 +394,11 @@ def collect_profile(
                         top_kernels=kernels[:20],
                         memcpy_ops=memcpys[:10],
                         cuda_api_ops=api_ops[:10],
+                        osrt_ops=osrt_ops,
+                        cpu_hotspots=cpu_hotspots,
                         bottleneck_tags=tags,
                         bottleneck_summary=summary,
+                        notes=notes,
                     )
             # Graceful fallback if nsys failed (e.g., restricted container permissions)
             chosen = "fallback"

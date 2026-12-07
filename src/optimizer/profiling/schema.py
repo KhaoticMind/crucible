@@ -32,6 +32,8 @@ class ProfileReport:
     top_kernels: list[KernelHotspot] = field(default_factory=list)
     memcpy_ops: list[KernelHotspot] = field(default_factory=list)
     cuda_api_ops: list[KernelHotspot] = field(default_factory=list)
+    osrt_ops: list[KernelHotspot] = field(default_factory=list)
+    cpu_hotspots: list[KernelHotspot] = field(default_factory=list)
     bottleneck_tags: list[str] = field(default_factory=list)
     bottleneck_summary: str = ""
     notes: str = ""
@@ -50,6 +52,8 @@ class ProfileReport:
             "top_kernels": [k.to_dict() for k in self.top_kernels],
             "memcpy_ops": [m.to_dict() for m in self.memcpy_ops],
             "cuda_api_ops": [a.to_dict() for a in self.cuda_api_ops],
+            "osrt_ops": [o.to_dict() for o in self.osrt_ops],
+            "cpu_hotspots": [c.to_dict() for c in self.cpu_hotspots],
             "bottleneck_tags": list(self.bottleneck_tags),
             "bottleneck_summary": self.bottleneck_summary,
             "notes": self.notes,
@@ -57,7 +61,7 @@ class ProfileReport:
 
     def compact_for_agent(self, max_kernels: int = 10) -> dict[str, Any]:
         """Compact evidence dict injected into the Researcher prompt."""
-        return {
+        out: dict[str, Any] = {
             "profiler": self.profiler,
             "backend": self.backend,
             "model": self.model_name,
@@ -67,6 +71,11 @@ class ProfileReport:
             "memcpy_ops": [m.to_dict() for m in self.memcpy_ops[:5]],
             "cuda_api_ops": [a.to_dict() for a in self.cuda_api_ops[:5]],
         }
+        if self.osrt_ops:
+            out["osrt_ops"] = [o.to_dict() for o in self.osrt_ops[:6]]
+        if self.cpu_hotspots:
+            out["cpu_hotspots"] = [c.to_dict() for c in self.cpu_hotspots[:8]]
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ProfileReport":
@@ -83,6 +92,8 @@ class ProfileReport:
             top_kernels=[KernelHotspot(**k) for k in data.get("top_kernels", [])],
             memcpy_ops=[KernelHotspot(**m) for m in data.get("memcpy_ops", [])],
             cuda_api_ops=[KernelHotspot(**a) for a in data.get("cuda_api_ops", [])],
+            osrt_ops=[KernelHotspot(**o) for o in data.get("osrt_ops", [])],
+            cpu_hotspots=[KernelHotspot(**c) for c in data.get("cpu_hotspots", [])],
             bottleneck_tags=list(data.get("bottleneck_tags", [])),
             bottleneck_summary=str(data.get("bottleneck_summary", "")),
             notes=str(data.get("notes", "")),

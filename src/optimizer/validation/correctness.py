@@ -8,11 +8,14 @@ Supports the three optimization classes defined in referencia.txt:
 from __future__ import annotations
 
 import difflib
+import os
 import re
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+from optimizer.adapters.strata import _auto_find_ple_gguf, _deterministic_token_line
 
 _TIMING_LINE_RE = re.compile(
     r"^\s*(\[\s*Prompt:\s*[\d.]+\s*t/s.*\]|Exiting\.{0,3}|EOF by user)\s*$",
@@ -233,5 +236,65 @@ def validate_llama_cli_equivalence(
         baseline_outputs=base_outputs,
         candidate_outputs=cand_outputs,
         prompts=test_prompts,
+        optimization_class=optimization_class,
+    )
+
+
+_STRATA_IDS_RE = re.compile(r"^ids:\s*(.+)$", re.MULTILINE)
+
+
+def _run_strata_q4_greedy(
+    strata_bin: Path,
+    model_path: Path,
+    ids_csv: str,
+    n_predict: int = 32,
+    cuda_home: str | None = None,
+    timeout: float = 180.0,
+) -> str:
+    """Run deterministic greedy token-id generation with strata-q4-lite."""
+    cmd = [str(strata_bin), "--model", str(model_path)]
+    ple = _auto_find_ple_gguf(model_path)
+    if ple is not None:
+        cmd.extend(["--ple-gguf", str(ple)])
+    cmd.extend(["--ids", ids_csv, "--gen", str(n_predict), "--max-ctx", "8192"])
+    env = os.environ.copy()
+    if cuda_home:
+        cuda_lib = str(Path(cuda_home) / "lib64")
+        env["LD_LIBRARY_PATH"] = cuda_lib + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"strata-q4-lite correctness check failed (exit {proc.returncode}): {proc.stderr[-800:]}"
+        )
+    m = _STRATA_IDS_RE.search(proc.stdout)
+    return m.group(1).strip() if m else proc.stdout.strip()
+
+
+def validate_strata_q4_equivalence(
+    baseline_bin: Path,
+    candidate_bin: Path,
+    model_path: Path,
+    optimization_class: str = "A_equivalent",
+    n_predict: int = 32,
+    cuda_home: str | None = None,
+) -> CorrectnessResult:
+    """Compare deterministic greedy token IDs from baseline vs candidate strata-q4-lite."""
+    prompt_ids = [
+        _deterministic_token_line(16, seed_offset=1),
+        _deterministic_token_line(32, seed_offset=2),
+    ]
+    labels = [f"ids_len16_seed1", f"ids_len32_seed2"]
+    base_outputs = [
+        _run_strata_q4_greedy(baseline_bin, model_path, ids, n_predict=n_predict, cuda_home=cuda_home)
+        for ids in prompt_ids
+    ]
+    cand_outputs = [
+        _run_strata_q4_greedy(candidate_bin, model_path, ids, n_predict=n_predict, cuda_home=cuda_home)
+        for ids in prompt_ids
+    ]
+    return evaluate_outputs(
+        baseline_outputs=base_outputs,
+        candidate_outputs=cand_outputs,
+        prompts=labels,
         optimization_class=optimization_class,
     )

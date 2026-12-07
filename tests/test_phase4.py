@@ -108,6 +108,36 @@ Time (%),Total Time (ns),Count,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),O
             self.assertIn("mul_mat_vec_q", prompt)
             self.assertIn("decode_mmvq_dominant", prompt)
 
+    def test_parse_nsys_osrt_and_cpu_hotspots(self) -> None:
+        from optimizer.profiling.collectors import parse_nsys_osrt_csv
+
+        osrt_csv = """Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+62.4,450000000,12000,37500.0,30000.0,1000,200000,5000.0,pread64
+31.2,225000000,450,500000.0,400000.0,10000,900000,80000.0,pthread_cond_wait
+"""
+        osrt = parse_nsys_osrt_csv(osrt_csv)
+        self.assertEqual(len(osrt), 2)
+        self.assertEqual(osrt[0].name, "pread64")
+        self.assertEqual(osrt[0].category, "osrt_syscall")
+        self.assertAlmostEqual(osrt[0].total_time_ms, 450.0, places=1)
+
+        rep = ProfileReport(
+            profiler="nsys",
+            engine_name="strata",
+            hardware_fingerprint="fp1",
+            model_name="Qwen4-35B-A3B-Compact.strata",
+            backend="cuda",
+            collected_at="2026-12-07T12:00:00+00:00",
+            osrt_ops=osrt,
+            cpu_hotspots=[KernelHotspot("strata::q4lite::ple_read", 24.5, 0.0, 0, 0.0, "cpu_symbol")],
+        )
+        compact = rep.compact_for_agent()
+        self.assertIn("osrt_ops", compact)
+        self.assertIn("cpu_hotspots", compact)
+        roundtrip = ProfileReport.from_dict(rep.to_dict())
+        self.assertEqual(len(roundtrip.osrt_ops), 2)
+        self.assertEqual(roundtrip.cpu_hotspots[0].name, "strata::q4lite::ple_read")
+
 
 if __name__ == "__main__":
     unittest.main()
