@@ -1,0 +1,41 @@
+# Long-context and sustained-decode workload suite (tens of thousands of tokens).
+# Designed to stress KV cache pressure, sparse/long attention, expert cache residency,
+# and steady-state PCIe/RAM offload rather than short startup-dominated runs.
+
+[suite]
+name = "long_context_v1"
+repetitions = 2
+warmup_runs = 1
+cooldown_seconds = 2.0
+
+[[workloads]]
+name = "ctx_8k_gen_512"
+prompt_tokens = 8192
+output_tokens = 512
+batch_size = 512
+ubatch_size = 512
+weight = 0.25
+
+[[workloads]]
+name = "ctx_16k_gen_1024"
+prompt_tokens = 16384
+output_tokens = 1024
+batch_size = 512
+ubatch_size = 512
+weight = 0.30
+
+[[workloads]]
+name = "ctx_32k_gen_512"
+prompt_tokens = 32768
+output_tokens = 512
+batch_size = 512
+ubatch_size = 512
+weight = 0.20
+
+[[workloads]]
+name = "sustained_decode_2k"
+prompt_tokens = 4096
+output_tokens = 2048
+batch_size = 512
+ubatch_size = 512
+weight = 0.25

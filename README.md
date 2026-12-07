@@ -166,6 +166,29 @@ Verifica qualidade funcional em tarefas de tool-calling JSON, coding, raciocíni
 
 ---
 
+## Sessões Agênticas Longas e Contexto Extenso (Multi-Engine OpenAI)
+
+Para avaliar e perfilar trabalho agêntico real de longa duração (múltiplos turnos, *thinking*, *tool calls*, reaproveitamento de KV prefix e dezenas de milhares de tokens), o harness inclui:
+
+- **`configs/long_context_workloads.toml`**: suíte de contexto longo (`8K/512`, `16K/1024`, `32K/512`, `4K/2048`) utilizável com `./optimizer baseline` e `./optimizer optimize`.
+- **`configs/agentic_long_session.json` + `benchmarks/agentic_openai_session.py`**: roteiro interativo de *coding agent* sobre um repositório virtual em memória (5 bugs reais `INC-101`..`INC-105`, ferramentas `list_dir`, `read_file`, `grep_search`, `edit_file`, `run_tests`, zero escrita em disco). **Funciona contra qualquer servidor OpenAI `/v1/chat/completions`** (`llama-server`, `strata serve.server`, `vLLM`, etc.):
+
+```bash
+# Exemplo genérico contra qualquer servidor OpenAI (Strata, llama-server, vLLM...)
+python3 benchmarks/agentic_openai_session.py \
+    --base-url http://127.0.0.1:8080/v1 \
+    --model <nome-do-modelo> \
+    --script configs/agentic_long_session.json \
+    --max-turns 22 \
+    --max-tokens 1024 \
+    --target-seconds 300 \
+    --json-out workspace/profiles/agentic_openai_report.json
+```
+
+- **`benchmarks/agentic_strata_session.py`**: driver de longa duração direto sobre `strata-q4-lite --serve` (`RESUME` / KV+GDN prefix reuse contínuo de `4K → 30K` tokens), ideal para profiling `nsys` + `perf` de 5 minutos em steady-state.
+
+---
+
 ## Suporte Multi-Engine
 
 Engines suportadas nativamente via `--type`:
@@ -216,6 +239,8 @@ Comparação lado a lado entre engines registradas no mesmo hardware:
 
 - `configs/workloads.toml` — suíte padrão de prefill/decode (`default_phase1`)
 - `configs/agentic_workloads.toml` — suíte agêntica multi-turno isolada (`agentic_v1`)
+- `configs/long_context_workloads.toml` — suíte de contexto longo e decode sustentado (`8K–32K` tokens)
+- `configs/agentic_long_session.json` — roteiro interativo de *coding agent* em repositório virtual (OpenAI API genérico)
 - `configs/optimization.toml` — parâmetros gerais do harness
 - `workspace/` *(ignorado pelo Git)* — `hardware_profile.json`, `experiments.db`, builds em `artifacts/` e worktrees temporárias
 - `models/` *(ignorado pelo Git)* — local sugerido para modelos `.gguf` / `.strata` baixados localmente

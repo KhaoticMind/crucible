@@ -215,6 +215,7 @@ def _llama_bench_profile_cmd(
     hardware: HardwareProfile,
     prompt_tokens: int,
     output_tokens: int,
+    profiles_dir: Path | None = None,
 ) -> list[str]:
     q4_bin = artifact.binaries.get("strata-q4-lite")
     if q4_bin and Path(q4_bin).exists() and "llama-bench" not in artifact.binaries:
@@ -222,10 +223,15 @@ def _llama_bench_profile_cmd(
         ple = _auto_find_ple_gguf(model_path)
         if ple is not None:
             cmd.extend(["--ple-gguf", str(ple)])
+        ids_csv = _deterministic_token_line(prompt_tokens, seed_offset=0)
+        if profiles_dir is not None and prompt_tokens > 1024:
+            ids_file = profiles_dir / f"profile_ids_p{prompt_tokens}.txt"
+            ids_file.write_text(ids_csv + "\n", encoding="utf-8")
+            cmd.extend(["--ids-file", str(ids_file)])
+        else:
+            cmd.extend(["--ids", ids_csv])
         cmd.extend(
             [
-                "--ids",
-                _deterministic_token_line(prompt_tokens, seed_offset=0),
                 "--gen",
                 str(output_tokens),
                 "--max-ctx",
@@ -278,7 +284,9 @@ def collect_profile(
     chosen = select_profiler(hardware, artifact.backend, requested=profiler)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     tag = experiment_id or f"build_{build_id or 0}"
-    bench_cmd = _llama_bench_profile_cmd(artifact, model_path, hardware, prompt_tokens, output_tokens)
+    bench_cmd = _llama_bench_profile_cmd(
+        artifact, model_path, hardware, prompt_tokens, output_tokens, profiles_dir=profiles_dir
+    )
 
     if chosen == "nsys":
         nsys_bin = find_profiler_binary("nsys", hardware)
