@@ -79,10 +79,15 @@ def select_best_parent(
     engine_name: str,
     hardware_fingerprint: str,
     model_name: str | None = None,
+    base_commit: str | None = None,
 ) -> dict[str, Any] | None:
-    """Select the highest-scoring accepted experiment for this (engine, hardware, model)."""
+    """Select the highest-scoring accepted experiment for this (engine, commit, hardware, model)."""
     accepted = store.list_experiments(
-        limit=200, engine_name=engine_name, status="accepted", model_name=model_name
+        limit=200,
+        engine_name=engine_name,
+        status="accepted",
+        model_name=model_name,
+        base_commit=base_commit,
     )
     matching = [
         e
@@ -173,9 +178,14 @@ def run_optimization_loop(
     start_time = time.monotonic()
     max_seconds = budget.max_hours * 3600.0
     consecutive_failures = 0
+    baseline_commit: str | None = baseline_run.get("git_commit") or None
 
     best_parent = select_best_parent(
-        store, engine_name, hardware.fingerprint(), model_name=model_path.name
+        store,
+        engine_name,
+        hardware.fingerprint(),
+        model_name=model_path.name,
+        base_commit=baseline_commit,
     )
     summary = OptimizationSummary(
         engine_name=engine_name,
@@ -285,7 +295,11 @@ def run_optimization_loop(
         # Parent selection: beam search (Phase 5) or greedy (Phase 3)
         if budget.search_strategy == "beam":
             sel = beam_selector.select_parent(
-                store, engine_name, hardware.fingerprint(), model_name=model_path.name
+                store,
+                engine_name,
+                hardware.fingerprint(),
+                model_name=model_path.name,
+                base_commit=baseline_commit,
             )
             parent_id = sel.parent_id
             parent = store.get_experiment(parent_id) if parent_id else None
@@ -293,7 +307,11 @@ def run_optimization_loop(
             strategy_note = sel.strategy_note
         else:
             parent = select_best_parent(
-                store, engine_name, hardware.fingerprint(), model_name=model_path.name
+                store,
+                engine_name,
+                hardware.fingerprint(),
+                model_name=model_path.name,
+                base_commit=baseline_commit,
             )
             parent_id = parent["id"] if parent else None
             parent_score = float(parent["score_s"]) if parent else 1.0

@@ -678,6 +678,7 @@ class ExperimentStore:
         engine_name: str | None = None,
         status: str | None = None,
         model_name: str | None = None,
+        base_commit: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -690,6 +691,9 @@ class ExperimentStore:
         if model_name:
             clauses.append("br.model_name = ?")
             params.append(model_name)
+        if base_commit:
+            clauses.append("e.base_commit = ?")
+            params.append(base_commit)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
         with self._connect() as conn:

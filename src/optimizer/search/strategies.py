@@ -97,9 +97,15 @@ class BeamSearchSelector:
         engine_name: str,
         hardware_fingerprint: str,
         model_name: str | None = None,
+        base_commit: str | None = None,
     ) -> CandidateSelection:
         """Pick the next parent node from the elite beam (+ baseline root) using UCB1."""
-        all_exps = store.list_experiments(limit=500, engine_name=engine_name, model_name=model_name)
+        all_exps = store.list_experiments(
+            limit=500,
+            engine_name=engine_name,
+            model_name=model_name,
+            base_commit=base_commit,
+        )
         elite = self.elite_population(all_exps, hardware_fingerprint)
         if not elite:
             return CandidateSelection(
