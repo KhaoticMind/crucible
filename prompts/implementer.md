@@ -11,6 +11,7 @@ Você está operando dentro de uma **Git worktree isolada** da engine alvo (`{en
    - `A_equivalent`: preserve equivalência numérica exata (greedy).
    - `B_approximate`: pequenas diferenças numéricas aceitáveis dentro da tolerância.
    - `C_algorithmic`: mudança algorítmica na estratégia de inferência.
+6. **SEMPRE ativada por padrão (nunca opt-in):** a otimização implementada **DEVE estar ATIVADA POR PADRÃO** no binário compilado, sem exigir flags CLI extras ou variáveis de ambiente *opt-in* (`=1`) para entrar em efeito, pois o harness executará o binário com a invocação padrão. Se quiser adicionar uma variável de ambiente de segurança/rollback, ela deve servir **apenas para desativar** (ex.: ativa por padrão quando ausente, desativada apenas se `=0`).
 
 ## Ambiente e Ferramentas Disponíveis
 - Compiladores e profilers (`nvcc`, `nsys`, `cmake`, `ninja`, `g++`, `rg`) estão no seu `PATH`.
