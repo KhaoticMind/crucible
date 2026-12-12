@@ -429,7 +429,7 @@ def collect_profile(
                     "--force-export=true",
                     str(rep_file),
                 ]
-                s_run = subprocess.run(stats_cmd, env=env, capture_output=True, text=True, timeout=120.0, check=False)
+                s_run = subprocess.run(stats_cmd, env=env, capture_output=True, text=True, timeout=360.0, check=False)
                 if s_run.returncode == 0:
                     kernels, memcpys, api_ops = parse_nsys_csv_reports(s_run.stdout)
                     osrt_ops: list[KernelHotspot] = []
@@ -444,7 +444,7 @@ def collect_profile(
                         env=env,
                         capture_output=True,
                         text=True,
-                        timeout=60.0,
+                        timeout=120.0,
                         check=False,
                     )
                     if o_run.returncode == 0:
