@@ -378,6 +378,7 @@ def collect_profile(
                 nsys_bin,
                 "profile",
                 "--trace=cuda,osrt",
+                "--cuda-graph-trace=node",
                 f"--sample={'cpu' if cpu_sample else 'none'}",
                 "--force-overwrite=true",
                 "-o",

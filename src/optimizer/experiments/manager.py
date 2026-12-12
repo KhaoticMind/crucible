@@ -1,6 +1,7 @@
 """High-level experiment lifecycle manager (Phase 2: worktrees, validation, paired eval)."""
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,10 @@ def propose_experiment(
         parent_patch = str(parent.get("patch_diff") or "")
 
     exp_id = store.next_experiment_id()
+    stale_wt = paths.worktrees_dir / exp_id
+    if stale_wt.exists():
+        # Clean up orphaned worktree directories left over from previous DBs/sessions
+        shutil.rmtree(stale_wt, ignore_errors=True)
     wt = create_worktree(
         repo_path=Path(engine["repo_path"]),
         worktrees_root=paths.worktrees_dir,
@@ -365,6 +370,10 @@ def combine_experiments(
 
     base_ref = str(exp_a.get("base_commit") or "HEAD")
     exp_id = store.next_experiment_id()
+    stale_wt = paths.worktrees_dir / exp_id
+    if stale_wt.exists():
+        # Clean up orphaned worktree directories left over from previous DBs/sessions
+        shutil.rmtree(stale_wt, ignore_errors=True)
     wt = create_worktree(
         repo_path=Path(engine["repo_path"]),
         worktrees_root=paths.worktrees_dir,
