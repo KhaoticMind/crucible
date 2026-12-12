@@ -1,92 +1,92 @@
-# Contribuindo para o Inference Optimizer Harness
+# Contributing to Crucible
 
-Este guia é destinado a desenvolvedores e agentes de engenharia que vão **editar, corrigir ou estender o código-fonte** deste repositório.  
-Se você quer apenas **usar** o harness para rodar benchmarks, autotuning ou otimizações em engines, consulte [README.md](README.md).
-
----
-
-## 1. Princípios Arquiteturais Inegociáveis
-
-1. **Separação Control Plane vs. Execution Plane**
-   - Este repositório é o *control plane* (descoberta, compilação, medição, validação, orquestração e persistência).
-   - O código-fonte das engines alvo (`llama.cpp`, `strata`, etc.) **nunca** deve ser versionado aqui; ele vive em diretórios externos (`/tmp/...`) ou worktrees isoladas em `workspace/worktrees/`.
-   - Os critérios de avaliação (`src/optimizer/evaluation/`), validação (`src/optimizer/validation/`) e workloads oficiais (`configs/*.toml`) devem ser imparciais e reproduzíveis.
-
-2. **Zero Dependências Python Externas**
-   - O runtime principal deve funcionar com **apenas a biblioteca padrão do Python 3.11+** (`sqlite3`, `tomllib`, `subprocess`, `urllib`, `unittest`, etc.).
-   - Não adicione dependências de `pip` (`numpy`, `pyyaml`, `pytest`, `requests`, etc.) ao código do harness.
-
-3. **Portabilidade Multiplataforma Real**
-   - **Nunca faça hardcode** de modelos de CPU/GPU, arquiteturas CUDA (`sm_86`, etc.), contagem de threads, caminhos absolutos específicos de máquina ou listas de flags específicas de uma única engine em prompts genéricos (`prompts/*.md`).
-   - Leia capacidades reais de `HardwareProfile` (`workspace/hardware_profile.json`).
-   - Garanta que chaves de persistência e consulta no SQLite sempre respeitem `hardware_fingerprint` e `model_name` para evitar vazamento entre máquinas ou modelos diferentes.
+This guide is for developers and engineering agents who are going to **edit, fix, or extend the source code** of this repository.  
+If you just want to **use** the harness to run benchmarks, autotuning, or optimizations on engines, see [README.md](README.md).
 
 ---
 
-## 2. Mapa de Módulos
+## 1. Non-Negotiable Architectural Principles
+
+1. **Control Plane vs. Execution Plane separation**
+   - This repository is the *control plane* (discovery, compilation, measurement, validation, orchestration, and persistence).
+   - The source code of target engines (`llama.cpp`, `strata`, etc.) must **never** be versioned here; it lives in external directories (`/tmp/...`) or isolated worktrees under `workspace/worktrees/`.
+   - Evaluation criteria (`src/optimizer/evaluation/`), validation (`src/optimizer/validation/`), and official workloads (`configs/*.toml`) must remain impartial and reproducible.
+
+2. **Zero External Python Dependencies**
+   - The main runtime must work with the **Python 3.11+ standard library only** (`sqlite3`, `tomllib`, `subprocess`, `urllib`, `unittest`, etc.).
+   - Do not add `pip` dependencies (`numpy`, `pyyaml`, `pytest`, `requests`, etc.) to the harness code.
+
+3. **Real Multiplatform Portability**
+   - **Never hardcode** CPU/GPU models, CUDA architectures (`sm_86`, etc.), thread counts, machine-specific absolute paths, or single-engine flag lists in generic prompts (`prompts/*.md`).
+   - Read real capabilities from `HardwareProfile` (`workspace/hardware_profile.json`).
+   - Ensure SQLite persistence and query keys always respect `hardware_fingerprint` and `model_name` to avoid leakage across different machines or models.
+
+---
+
+## 2. Module Map
 
 ```text
-engine_harness/
-├── optimizer                      # Entrypoint executável (chama optimizer.cli)
-├── configs/                       # Suítes TOML (workloads.toml, agentic_workloads.toml, optimization.toml)
-├── prompts/                       # Templates de prompts (researcher.md, implementer.md, repair.md, autotuner.md)
-├── benchmarks/micro/              # Microbenchmarks nativos portáveis (C++17 STREAM Triad + CUDA mem/PCIe)
+crucible/
+├── optimizer                      # Executable entrypoint (calls optimizer.cli)
+├── configs/                       # TOML suites (workloads.toml, agentic_workloads.toml, optimization.toml)
+├── prompts/                       # Prompt templates (researcher.md, implementer.md, repair.md, autotuner.md)
+├── benchmarks/micro/              # Portable native microbenchmarks (C++17 STREAM Triad + CUDA mem/PCIe)
 ├── src/optimizer/
-│   ├── cli.py                     # Parsing de argumentos e despacho de todos os subcomandos
-│   ├── config.py                  # Carregamento de configs TOML e WorkspacePaths
-│   ├── hardware/                  # Probes OS/CPU/GPU/toolchain, microbenchmarks e TelemetryMonitor
-│   ├── adapters/                  # Protocolo EngineAdapter + registry + llama_cpp, ik_llama_cpp, strata, vllm, custom
-│   ├── evaluation/                # Runner determinístico, suíte agêntica, estatísticas, comparação pareada e S(E)
-│   ├── validation/                # Corretude determinística (Classes A/B/C) e qualidade cognitiva (quality.py)
-│   ├── profiling/                 # Coletores nsys / perf / fallback e diagnóstico de gargalos
-│   ├── sandbox/                   # Gerenciamento de Git worktrees isoladas e geração/aplicação de patches
-│   ├── agents/                    # Runner de agentes CLI, researcher, implementer, autotuner (B1)
+│   ├── cli.py                     # Argument parsing and dispatch of all subcommands
+│   ├── config.py                  # TOML config loading and WorkspacePaths
+│   ├── hardware/                  # OS/CPU/GPU/toolchain probes, microbenchmarks, and TelemetryMonitor
+│   ├── adapters/                  # EngineAdapter protocol + registry + llama_cpp, ik_llama_cpp, strata, vllm, custom
+│   ├── evaluation/                # Deterministic runner, agentic suite, statistics, paired comparison, and S(E)
+│   ├── validation/                # Deterministic correctness (Classes A/B/C) and cognitive quality (quality.py)
+│   ├── profiling/                 # nsys / perf / fallback collectors and bottleneck diagnosis
+│   ├── sandbox/                   # Isolated Git worktree management and patch generation/application
+│   ├── agents/                    # CLI agent runner, researcher, implementer, autotuner (B1)
 │   ├── search/                    # BeamSearchSelector, CategoryBandit (UCB1), stalled-scope detector, crossover
-│   ├── experiments/               # Ciclo de vida de experimentos (propose, evaluate, combine, export-best)
-│   ├── orchestrator/              # Loop autônomo com controle de orçamento e auto-reparo (build e runtime crash)
-│   └── storage/                   # Persistência SQLite + FTS5 (db.py)
-└── tests/                         # Suíte de testes unitários (unittest)
+│   ├── experiments/               # Experiment lifecycle (propose, evaluate, combine, export-best)
+│   ├── orchestrator/              # Autonomous loop with budget control and auto-repair (build and runtime crash)
+│   └── storage/                   # SQLite persistence + FTS5 (db.py)
+└── tests/                         # Unit test suite (unittest)
 ```
 
 ---
 
-## 3. Como Estender o Harness
+## 3. How to Extend the Harness
 
-### Adicionar um novo `EngineAdapter`
+### Adding a New `EngineAdapter`
 
-1. Crie `src/optimizer/adapters/<nova_engine>.py` implementando o protocolo `EngineAdapter` definido em [base.py](src/optimizer/adapters/base.py):
+1. Create `src/optimizer/adapters/<new_engine>.py` implementing the `EngineAdapter` protocol defined in [base.py](src/optimizer/adapters/base.py):
    - `engine_type: str`
    - `capabilities() -> EngineCapabilities`
    - `build(engine_name, repo_path, build_dir, hardware, backend, extra_cmake_flags) -> BuildArtifact`
    - `benchmark_workload(artifact, model_path, workload, hardware, repetitions, warmup_runs) -> list[BenchmarkSample]`
-2. Derive flags de arquitetura/GPU a partir de `hardware` (`HardwareProfile`), nunca hardcoded.
-3. Configure `CCACHE_DIR` dentro de `build_dir.parent / ".ccache"` para funcionar em ambientes com home somente-leitura.
-4. Registre o adapter em [registry.py](src/optimizer/adapters/registry.py).
-5. Adicione testes unitários em `tests/` cobrindo registro, detecção de flags e parsing de saída.
+2. Derive architecture/GPU flags from `hardware` (`HardwareProfile`), never hardcoded.
+3. Set `CCACHE_DIR` inside `build_dir.parent / ".ccache"` so it works in read-only home environments.
+4. Register the adapter in [registry.py](src/optimizer/adapters/registry.py).
+5. Add unit tests in `tests/` covering registration, flag detection, and output parsing.
 
-### Evoluir Prompts de Agentes (`prompts/`)
+### Evolving Agent Prompts (`prompts/`)
 
-- Mantenha os prompts (`researcher.md`, `implementer.md`, `repair.md`, `autotuner.md`) **agnósticos à engine e ao hardware**.
-- Injete dados concretos dinamicamente (perfil de hardware, telemetria de VRAM/GPU, hotspots de profiling, histórico de tentativas e `--help` da engine) em vez de fixar heurísticas específicas no texto do template.
+- Keep the prompts (`researcher.md`, `implementer.md`, `repair.md`, `autotuner.md`) **agnostic to engine and hardware**.
+- Inject concrete data dynamically (hardware profile, VRAM/GPU telemetry, profiling hotspots, attempt history, and the engine's `--help`) instead of baking engine-specific heuristics into the template text.
 
-### Alterações no Banco SQLite (`src/optimizer/storage/db.py`)
+### SQLite Schema Changes (`src/optimizer/storage/db.py`)
 
-- Sempre use o `@contextmanager` `_connect()` para garantir fechamento explícito das conexões (evitando `ResourceWarning` no Python 3.13+).
-- Mantenha migrações retrocompatíveis (`CREATE TABLE IF NOT EXISTS`, verificação de colunas via `PRAGMA table_info` + `ALTER TABLE ADD COLUMN` quando necessário).
-- Filtre consultas de histórico, configs de runtime e beam search por `hardware_fingerprint` e `model_name`.
+- Always use the `@contextmanager` `_connect()` to guarantee explicit connection closing (avoiding `ResourceWarning` on Python 3.13+).
+- Keep migrations backward-compatible (`CREATE TABLE IF NOT EXISTS`, column checks via `PRAGMA table_info` + `ALTER TABLE ADD COLUMN` when needed).
+- Filter history queries, runtime configs, and beam search by `hardware_fingerprint` and `model_name`.
 
 ---
 
-## 4. Verificação Obrigatória e Higiene do Repositório
+## 4. Mandatory Verification and Repository Hygiene
 
-Antes de abrir PR ou commitar qualquer alteração no harness, execute a suíte completa de testes e verifique que não há falhas nem warnings:
+Before opening a PR or committing any harness change, run the full test suite and make sure there are no failures or warnings:
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
-### Regras de Git e Arquivos Temporários
+### Git and Temporary File Rules
 
-- **Não versione** artefatos locais (`workspace/`), modelos (`models/`, `*.gguf`, `*.strata`, `*.safetensors`) ou clones de engines externas.
-- Use `/tmp` ou diretórios externos para clonar engines de teste e armazenar modelos temporários.
-- Escreva testes unitários isolados (usando `tempfile.TemporaryDirectory` e mocks/fakes) que não dependam de GPU, rede ou modelos reais para rodar no CI/localmente.
+- **Do not version** local artifacts (`workspace/`), models (`models/`, `*.gguf`, `*.strata`, `*.safetensors`), or clones of external engines.
+- Use `/tmp` or external directories to clone engines for testing and store temporary models.
+- Write isolated unit tests (using `tempfile.TemporaryDirectory` and mocks/fakes) that do not depend on GPUs, network, or real models so they can run in CI/locally.
