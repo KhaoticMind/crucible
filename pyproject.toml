@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "inference-optimizer"
 version = "0.1.0"
 description = "Hardware-aware autonomous LLM inference optimization harness (Phase 1 MVP)"
+license = {text = "MIT"}
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
