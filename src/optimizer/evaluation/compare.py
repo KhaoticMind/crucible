@@ -25,14 +25,65 @@ class PairedComparisonResult:
         return asdict(self)
 
 
-def _extract_time_samples(row: dict[str, Any]) -> list[float]:
+def _is_openai_session_row(row: dict[str, Any]) -> bool:
+    raw = row.get("raw_samples") or []
+    return bool(
+        raw
+        and isinstance(raw[0], dict)
+        and "overall_decode_tps" in raw[0]
+        and "overall_prefill_tps" in raw[0]
+    )
+
+
+def _normalized_session_time(
+    pp_tokens: float,
+    tg_tokens: float,
+    pp_tps: float | None,
+    tg_tps: float | None,
+) -> float | None:
+    """Equivalent time to process fixed (pp_tokens, tg_tokens) at measured pure rates."""
+    total = 0.0
+    if pp_tokens > 0:
+        if not pp_tps or pp_tps <= 0:
+            return None
+        total += pp_tokens / pp_tps
+    if tg_tokens > 0:
+        if not tg_tps or tg_tps <= 0:
+            return None
+        total += tg_tokens / tg_tps
+    return total if total > 0 else None
+
+
+def _extract_time_samples(
+    row: dict[str, Any],
+    ref_pp_tokens: float | None = None,
+    ref_tg_tokens: float | None = None,
+) -> list[float]:
     raw = row.get("raw_samples") or []
     vals: list[float] = []
     for sample in raw:
-        if isinstance(sample, dict) and isinstance(sample.get("total_time_s"), (int, float)):
-            t = float(sample["total_time_s"])
-            if t > 0:
+        if not isinstance(sample, dict):
+            continue
+        if (
+            ref_pp_tokens is not None
+            and ref_tg_tokens is not None
+            and "overall_decode_tps" in sample
+            and "overall_prefill_tps" in sample
+        ):
+            t = _normalized_session_time(
+                ref_pp_tokens,
+                ref_tg_tokens,
+                float(sample["overall_prefill_tps"]),
+                float(sample["overall_decode_tps"]),
+            )
+            if t and t > 0:
                 vals.append(t)
+                continue
+        raw_t = sample.get("total_time_s")
+        if raw_t is None:
+            raw_t = sample.get("wall_s")
+        if isinstance(raw_t, (int, float)) and float(raw_t) > 0:
+            vals.append(float(raw_t))
     return vals
 
 
@@ -45,8 +96,9 @@ def compute_adaptive_threshold(
 ) -> tuple[float, float | None]:
     """Compute a statistically grounded speedup threshold from measured sample variance.
 
-    Uses the weighted pooled relative standard error of total_time_s across baseline and
-    candidate repetitions: threshold = max(min_floor, 1.0 + z_sigma * combined_rel_se).
+    Uses the weighted pooled relative standard error of repetition times (pure
+    rate-normalized time for interactive OpenAI sessions, or total_time_s for
+    fixed-token benchmarks): threshold = max(min_floor, 1.0 + z_sigma * combined_rel_se).
     """
     base_map = {r["workload_name"]: r for r in base_rows}
     cand_map = {r["workload_name"]: r for r in cand_rows}
@@ -60,8 +112,11 @@ def compute_adaptive_threshold(
             continue
         c = cand_map[name]
         w = float(b.get("weight", 1.0))
-        b_samples = _extract_time_samples(b)
-        c_samples = _extract_time_samples(c)
+        use_norm = _is_openai_session_row(b) or _is_openai_session_row(c)
+        ref_pp = float(b.get("prompt_tokens") or 0) if use_norm else None
+        ref_tg = float(b.get("output_tokens") or 0) if use_norm else None
+        b_samples = _extract_time_samples(b, ref_pp, ref_tg)
+        c_samples = _extract_time_samples(c, ref_pp, ref_tg)
 
         rel_se_sq = 0.0
         has_var = False
@@ -132,6 +187,30 @@ def compare_runs(
         c = cand_map[name]
         bt = b.get("total_time_s_mean")
         ct = c.get("total_time_s_mean")
+
+        # For interactive multi-turn OpenAI sessions (or when generated/prompt token
+        # counts diverge due to normal model trajectory variation), compute S(E)
+        # strictly from pure prefill_tps and decode_tps weighted by the baseline's
+        # phase mix, eliminating token-count / verbosity bias.
+        use_rate_norm = (
+            _is_openai_session_row(b)
+            or _is_openai_session_row(c)
+            or b.get("prompt_tokens") != c.get("prompt_tokens")
+            or b.get("output_tokens") != c.get("output_tokens")
+        )
+        if use_rate_norm:
+            b_pp_tok = float(b.get("prompt_tokens") or 0)
+            b_tg_tok = float(b.get("output_tokens") or 0)
+            b_norm = _normalized_session_time(
+                b_pp_tok, b_tg_tok, b.get("prefill_tps_mean"), b.get("decode_tps_mean")
+            )
+            c_norm = _normalized_session_time(
+                b_pp_tok, b_tg_tok, c.get("prefill_tps_mean"), c.get("decode_tps_mean")
+            )
+            if b_norm and c_norm:
+                bt = b_norm
+                ct = c_norm
+
         if bt and ct and bt > 0 and ct > 0:
             base_times[name] = float(bt)
             cand_times[name] = float(ct)

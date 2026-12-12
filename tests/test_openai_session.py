@@ -242,6 +242,91 @@ class TestOpenAISessionSuite(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_compare_runs_rate_normalizes_variable_token_sessions(self) -> None:
+        from optimizer.evaluation.compare import compare_runs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ExperimentStore(Path(tmp) / "exp.db")
+            hw = _dummy_hw()
+            store.save_hardware_profile(hw)
+            store.register_engine("llama_cpp", "llama_cpp", Path(tmp))
+
+            base_id = store.create_benchmark_run(
+                "baseline", "llama_cpp", None, hw.fingerprint(), "agentic_coding_long_v1", Path(tmp) / "m.gguf"
+            )
+            store.save_workload_result(
+                run_id=base_id,
+                workload_name="agentic_coding_long_v1",
+                weight=1.0,
+                prompt_tokens=10000,
+                output_tokens=10000,
+                prefill_tps_mean=500.0,
+                prefill_tps_stdev=2.0,
+                decode_tps_mean=80.0,
+                decode_tps_stdev=0.4,
+                total_time_s_mean=145.0,
+                raw_samples=[
+                    {"overall_prefill_tps": 498.0, "overall_decode_tps": 79.6, "wall_s": 145.7},
+                    {"overall_prefill_tps": 500.0, "overall_decode_tps": 80.0, "wall_s": 145.0},
+                    {"overall_prefill_tps": 502.0, "overall_decode_tps": 80.4, "wall_s": 144.3},
+                ],
+            )
+            store.finish_benchmark_run(base_id, "completed", {})
+
+            # Slower candidate that wrote 25% fewer tokens (lower raw wall_s, slower pp & tg)
+            slower_shorter_id = store.create_benchmark_run(
+                "candidate", "llama_cpp", None, hw.fingerprint(), "agentic_coding_long_v1", Path(tmp) / "m.gguf"
+            )
+            store.save_workload_result(
+                run_id=slower_shorter_id,
+                workload_name="agentic_coding_long_v1",
+                weight=1.0,
+                prompt_tokens=10000,
+                output_tokens=7500,
+                prefill_tps_mean=480.0,
+                prefill_tps_stdev=2.0,
+                decode_tps_mean=75.0,
+                decode_tps_stdev=0.4,
+                total_time_s_mean=120.8,
+                raw_samples=[
+                    {"overall_prefill_tps": 478.0, "overall_decode_tps": 74.6, "wall_s": 121.4},
+                    {"overall_prefill_tps": 480.0, "overall_decode_tps": 75.0, "wall_s": 120.8},
+                    {"overall_prefill_tps": 482.0, "overall_decode_tps": 75.4, "wall_s": 120.2},
+                ],
+            )
+            store.finish_benchmark_run(slower_shorter_id, "completed", {})
+
+            cmp_bad = compare_runs(store, base_id, slower_shorter_id, correctness_passed=True, min_speedup="auto")
+            self.assertFalse(cmp_bad.accepted)
+            self.assertLess(cmp_bad.score_s, 1.0)
+
+            # Faster candidate that wrote 20% MORE tokens (higher raw wall_s, faster pp & tg)
+            faster_longer_id = store.create_benchmark_run(
+                "candidate", "llama_cpp", None, hw.fingerprint(), "agentic_coding_long_v1", Path(tmp) / "m.gguf"
+            )
+            store.save_workload_result(
+                run_id=faster_longer_id,
+                workload_name="agentic_coding_long_v1",
+                weight=1.0,
+                prompt_tokens=12000,
+                output_tokens=12000,
+                prefill_tps_mean=650.0,
+                prefill_tps_stdev=2.0,
+                decode_tps_mean=88.0,
+                decode_tps_stdev=0.4,
+                total_time_s_mean=154.8,
+                raw_samples=[
+                    {"overall_prefill_tps": 648.0, "overall_decode_tps": 87.6, "wall_s": 155.5},
+                    {"overall_prefill_tps": 650.0, "overall_decode_tps": 88.0, "wall_s": 154.8},
+                    {"overall_prefill_tps": 652.0, "overall_decode_tps": 88.4, "wall_s": 154.1},
+                ],
+            )
+            store.finish_benchmark_run(faster_longer_id, "completed", {})
+
+            cmp_good = compare_runs(store, base_id, faster_longer_id, correctness_passed=True, min_speedup="auto")
+            self.assertTrue(cmp_good.accepted)
+            self.assertGreater(cmp_good.score_s, 1.10)
+
 
 if __name__ == "__main__":
     unittest.main()
