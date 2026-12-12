@@ -198,7 +198,7 @@ def build_researcher_prompt(
             "History:\n{history_summary}\n"
         )
 
-    prof_payload = profile_evidence or {"note": "Nenhum profiling coletado ainda; execute `./optimizer profile`."}
+    prof_payload = profile_evidence or {"note": "No profiling collected yet; run `./optimizer profile`."}
     enriched_base = dict(baseline_summary)
     phase_shares = _compute_phase_time_shares(baseline_summary)
     if phase_shares and "amdahl_phase_shares" not in enriched_base:

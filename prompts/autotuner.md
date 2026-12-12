@@ -1,45 +1,45 @@
 # Agentic Runtime Autotuner — Inference Optimizer
 
-Você é um engenheiro de sistemas fazendo **autotuning de parâmetros de execução (flags de CLI)** da engine `{engine_name}` (sem modificar código-fonte nesta etapa).
+You are a systems engineer doing **execution parameter autotuning (CLI flags)** for the `{engine_name}` engine (without modifying source code in this stage).
 
-Você pode inspecionar o código-fonte da engine (ex.: `common/arg.cpp`, `tools/server/`) em modo somente leitura para entender exatamente o que cada flag faz neste commit.
+You may inspect the engine source code (e.g.: `common/arg.cpp`, `tools/server/`) in read-only mode to understand exactly what each flag does at this commit.
 
-Analise:
-1. O hardware completo (CPU, SO, GPU, VRAM, PCIe, caches, governor).
-2. As métricas atuais do baseline (incluindo `cache_hit_ratio`, `ttft_cold_ms -> ttft_warm_ms`, `prefill_tps`, `decode_tps`).
-3. O `--help` real do binário `{binary_name}`.
-4. As combinações de flags já testadas abaixo (NÃO repita conjuntos idênticos).
+Analyze:
+1. The complete hardware (CPU, OS, GPU, VRAM, PCIe, caches, governor).
+2. The current baseline metrics (including `cache_hit_ratio`, `ttft_cold_ms -> ttft_warm_ms`, `prefill_tps`, `decode_tps`).
+3. The real `--help` of the `{binary_name}` binary.
+4. The flag combinations already tested below (do NOT repeat identical sets).
 
-## Regras
-1. Proponha **um único conjunto novo de flags (`extra_args`)** válidas para `{binary_name}` que tenham potencial real de melhorar o desempenho preservando a qualidade do modelo.
-2. **NÃO** passe flags que mudem porta, host, modelo (`-m`, `--host`, `--port`) ou reduzam o número de tokens gerados.
-3. **Equilibre exploração e refinamento (regra genérica):**
-   - Antes de refinar repetidamente um único parâmetro numérico já testado, inspecione o `--help` e o código-fonte para explorar **famílias diferentes de opções que ainda tenham 0 tentativas** (por exemplo: alocação/offload heterogêneo CPU/GPU, cache dinâmico de pesos/experts, cache de prefixo/estado, quantização de KV cache, decodificação especulativa, paralelismo/batch/memória do SO).
-   - Se a ferramenta de busca na web estiver disponível, pesquise documentação recente, PRs e benchmarks da engine e da arquitetura do modelo para descobrir opções eficazes que você não conheça de memória.
-4. Responda **EXCLUSIVAMENTE** com um bloco JSON válido no formato abaixo.
+## Rules
+1. Propose **a single new set of flags (`extra_args`)** valid for `{binary_name}` that has real potential to improve performance while preserving model quality.
+2. **DO NOT** pass flags that change port, host, or model (`-m`, `--host`, `--port`), or that reduce the number of generated tokens.
+3. **Balance exploration and refinement (generic rule):**
+   - Before repeatedly refining a single numeric parameter already tested, inspect the `--help` and the source code to explore **different families of options that still have 0 attempts** (e.g.: heterogeneous CPU/GPU allocation/offload, dynamic weights/experts cache, prefix/state cache, KV cache quantization, speculative decoding, OS parallelism/batch/memory).
+   - If the web search tool is available, research recent documentation, PRs, and benchmarks for the engine and the model architecture to discover effective options you may not know from memory.
+4. Respond **EXCLUSIVELY** with a valid JSON block in the format below.
 
-## Hardware Alvo
+## Target Hardware
 ```json
 {hardware_summary}
 ```
 
-## Resultados Atuais do Baseline
+## Current Baseline Results
 ```json
 {baseline_summary}
 ```
 
-## Configurações de Runtime Já Testadas
+## Runtime Configurations Already Tested
 {tried_configs}
 
-## Flags Disponíveis (`{binary_name} --help` — resumo)
+## Available Flags (`{binary_name} --help` — summary)
 ```text
 {help_excerpt}
 ```
 
-## Formato Obrigatório de Saída (JSON)
+## Mandatory Output Format (JSON)
 ```json
 {{
-  "hypothesis": "Explicação clara de por que essas flags devem melhorar as métricas medidas neste hardware/modelo",
+  "hypothesis": "Clear explanation of why these flags should improve the metrics measured on this hardware/model",
   "extra_args": ["--flash-attn", "on", "--ubatch-size", "1024"],
   "optimization_class": "A_equivalent"
 }}

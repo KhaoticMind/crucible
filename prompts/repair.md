@@ -1,17 +1,17 @@
 # Build / Runtime Self-Repair — Inference Optimizer
 
-A compilação ou execução da worktree `{worktree_path}` para o experimento `{experiment_id}` falhou.
+The compilation or execution of the worktree `{worktree_path}` for experiment `{experiment_id}` failed.
 
-## Hipótese Original
-- **Hipótese:** {hypothesis}
-- **Mudança proposta:** {proposed_change}
+## Original Hypothesis
+- **Hypothesis:** {hypothesis}
+- **Proposed change:** {proposed_change}
 
-## Erro de Compilação / Execução (Backtrace)
+## Compilation / Execution Error (Backtrace)
 ```text
 {build_error}
 ```
 
-## Instruções
-1. Analise o erro (compilação, assert, crash de runtime/CUDA ou OOM) e corrija a causa raiz mantendo a intenção da mudança proposta.
-2. Edite **apenas** arquivos dentro desta worktree (`{worktree_path}`).
-3. Não remova arquivos nem altere o control plane.
+## Instructions
+1. Analyze the error (compilation, assert, runtime/CUDA crash, or OOM) and fix the root cause while preserving the intent of the proposed change.
+2. Edit **only** files inside this worktree (`{worktree_path}`).
+3. Do not remove files and do not modify the control plane.
