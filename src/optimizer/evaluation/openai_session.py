@@ -670,12 +670,21 @@ def build_openai_server_command(
     return cmd, env, model_path.stem
 
 
-def _wait_server_ready(port: int, proc: subprocess.Popen[str], timeout_s: float = 120.0) -> None:
+def _wait_server_ready(
+    port: int,
+    proc: subprocess.Popen[str],
+    timeout_s: float = 120.0,
+    stderr_path: Path | None = None,
+) -> None:
     deadline = time.perf_counter() + timeout_s
     url = f"http://127.0.0.1:{port}/health"
     while time.perf_counter() < deadline:
         if proc.poll() is not None:
-            out_err = (proc.stderr.read() if proc.stderr else "")[-1500:]
+            out_err = ""
+            if stderr_path and stderr_path.exists():
+                out_err = stderr_path.read_text(encoding="utf-8", errors="replace")[-1500:]
+            elif proc.stderr:
+                out_err = proc.stderr.read()[-1500:]
             raise RuntimeError(f"OpenAI server exited prematurely (code {proc.returncode}):\n{out_err}")
         try:
             with urllib.request.urlopen(url, timeout=2.0) as resp:
@@ -699,6 +708,7 @@ def managed_openai_server(
     """Context manager that starts and cleanly stops a local OpenAI-compatible server."""
     port = _find_free_port()
     with tempfile.TemporaryDirectory(prefix="opt_openai_srv_") as tmp:
+        tmp_path = Path(tmp)
         cmd, env, model_name = build_openai_server_command(
             artifact=artifact,
             model_path=model_path,
@@ -706,27 +716,33 @@ def managed_openai_server(
             port=port,
             ctx_size=ctx_size,
             extra_server_args=extra_server_args,
-            temp_dir=Path(tmp),
+            temp_dir=tmp_path,
         )
         full_cmd = [*(cmd_prefix or []), *cmd]
-        proc = subprocess.Popen(
-            full_cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
-        try:
-            _wait_server_ready(port, proc, timeout_s=150.0)
-            yield f"http://127.0.0.1:{port}/v1", model_name
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5.0)
+        stderr_path = tmp_path / "server.err"
+        # Use a temp file instead of PIPE so long multi-turn runs under profilers
+        # (e.g. nsys + llama-server) never block on a full 64 KiB OS pipe buffer.
+        with stderr_path.open("w", encoding="utf-8", errors="replace") as err_fh:
+            proc = subprocess.Popen(
+                full_cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=err_fh,
+                text=True,
+                env=env,
+            )
+            try:
+                _wait_server_ready(port, proc, timeout_s=150.0, stderr_path=stderr_path)
+                yield f"http://127.0.0.1:{port}/v1", model_name
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    # Profilers like nsys need time after SIGTERM to flush & compress .nsys-rep
+                    wait_s = 120.0 if cmd_prefix else 15.0
+                    try:
+                        proc.wait(timeout=wait_s)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
 
 
 def run_openai_session_suite(
