@@ -168,6 +168,80 @@ class TestOpenAISessionSuite(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_truncated_tool_call_json_sanitized_in_history(self) -> None:
+        seen_bodies: list[dict] = []
+
+        class StrictToolServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_bodies.append(body)
+                # Mirror llama-server strict JSON parsing of historical assistant tool_calls
+                for msg in body.get("messages", []):
+                    for tc in msg.get("tool_calls") or []:
+                        json.loads(tc["function"]["arguments"])
+
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if len(seen_bodies) == 1:
+                    chunks = [
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_trunc",
+                                                "function": {"name": "edit_file", "arguments": '{"path": "a.py", "target": "unterminated'},
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        },
+                        {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10}},
+                    ]
+                else:
+                    chunks = [
+                        {"choices": [{"delta": {"content": "Recovered cleanly."}}]},
+                        {"choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 5}},
+                    ]
+                for ch in chunks:
+                    self.wfile.write(f"data: {json.dumps(ch)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StrictToolServer)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            from optimizer.evaluation.openai_session import execute_openai_session
+
+            suite = OpenAISessionSuite(
+                name="trunc_test",
+                system_prompt="sys",
+                virtual_files={"a.py": "x = 1\n"},
+                user_script_steps=["Edit a.py."],
+                max_turns=3,
+                max_tokens_per_turn=32,
+                target_seconds=30.0,
+                repetitions=1,
+            )
+            res = execute_openai_session(f"http://127.0.0.1:{port}/v1", "mock", suite, verbose=False)
+            self.assertEqual(res["turns"], 2)
+            self.assertFalse(res["turn_details"][0]["valid_tool_json"])
+            self.assertEqual(seen_bodies[1]["messages"][2]["tool_calls"][0]["function"]["arguments"], "{}")
+            self.assertIn("ERROR:", seen_bodies[1]["messages"][3]["content"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

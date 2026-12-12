@@ -302,7 +302,17 @@ def call_chat_completion_stream(
     usage: dict[str, Any] = {}
     chunk_count = 0
 
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    try:
+        resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:500]
+        except Exception:
+            pass
+        raise RuntimeError(f"OpenAI HTTP {exc.code} at {url}: {body or exc.reason}") from exc
+
+    with resp_ctx as resp:
         for raw_line in resp:
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line or not line.startswith("data:"):
@@ -421,27 +431,47 @@ def execute_openai_session(
         )
 
         assistant_msg: dict[str, Any] = {"role": "assistant", "content": res["content"] or ""}
-        if res["tool_calls"]:
-            assistant_msg["tool_calls"] = res["tool_calls"]
-        messages.append(assistant_msg)
-
         had_thinking = bool(res["reasoning"].strip() or "<think>" in res["content"])
         tool_names: list[str] = []
         valid_tool_json = True
 
         done_script = False
         if res["tool_calls"]:
+            sanitized_tool_calls: list[dict[str, Any]] = []
+            tool_messages: list[dict[str, Any]] = []
             for tc in res["tool_calls"]:
                 fn_name = tc["function"]["name"]
                 tool_names.append(fn_name)
                 raw_args = tc["function"].get("arguments") or "{}"
+                args_valid = True
                 try:
                     parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    if not isinstance(parsed_args, dict):
+                        parsed_args = {}
+                        args_valid = False
                 except json.JSONDecodeError:
                     parsed_args = {}
+                    args_valid = False
+                if not args_valid:
                     valid_tool_json = False
-                tool_out = repo.execute_tool(fn_name, parsed_args)
-                messages.append(
+                # Always serialize valid JSON arguments in assistant history so strict
+                # OpenAI/Jinja servers (e.g. llama-server) do not HTTP-500 on truncated calls.
+                sanitized_tc = {
+                    "id": tc["id"],
+                    "type": tc.get("type", "function"),
+                    "function": {
+                        "name": fn_name,
+                        "arguments": json.dumps(parsed_args) if not args_valid else (
+                            raw_args if isinstance(raw_args, str) else json.dumps(parsed_args)
+                        ),
+                    },
+                }
+                sanitized_tool_calls.append(sanitized_tc)
+                if args_valid:
+                    tool_out = repo.execute_tool(fn_name, parsed_args)
+                else:
+                    tool_out = "ERROR: malformed or truncated JSON arguments; retry with valid JSON."
+                tool_messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc["id"],
@@ -449,7 +479,11 @@ def execute_openai_session(
                         "content": tool_out,
                     }
                 )
+            assistant_msg["tool_calls"] = sanitized_tool_calls
+            messages.append(assistant_msg)
+            messages.extend(tool_messages)
         else:
+            messages.append(assistant_msg)
             if step_idx < len(steps):
                 messages.append({"role": "user", "content": steps[step_idx]})
                 step_idx += 1
