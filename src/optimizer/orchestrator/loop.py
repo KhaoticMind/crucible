@@ -155,15 +155,42 @@ def run_optimization_loop(
         raise ValueError(f"Engine '{engine_name}' is not registered.")
     repo_path = Path(engine["repo_path"])
 
+    best_rt_init = store.get_best_runtime_config(
+        engine_name=engine_name,
+        hardware_fingerprint=hardware.fingerprint(),
+        suite_name=suite.name,
+        model_name=model_path.name,
+    )
+    active_runtime_args: list[str] = []
     if baseline_run_id is not None:
         baseline_run = store.get_benchmark_run(baseline_run_id)
+        if (
+            best_rt_init
+            and best_rt_init.get("extra_args")
+            and best_rt_init.get("run_id")
+            and int(best_rt_init["run_id"]) == int(baseline_run_id)
+        ):
+            active_runtime_args = list(best_rt_init["extra_args"])
     else:
-        baseline_run = store.get_latest_baseline_run(
-            engine_name=engine_name,
-            hardware_fingerprint=hardware.fingerprint(),
-            model_name=model_path.name,
-            suite_name=suite.name,
-        )
+        if best_rt_init and best_rt_init.get("extra_args") and best_rt_init.get("run_id"):
+            rt_baseline = store.get_benchmark_run(int(best_rt_init["run_id"]))
+            if rt_baseline:
+                baseline_run = rt_baseline
+                active_runtime_args = list(best_rt_init["extra_args"])
+            else:
+                baseline_run = store.get_latest_baseline_run(
+                    engine_name=engine_name,
+                    hardware_fingerprint=hardware.fingerprint(),
+                    model_name=model_path.name,
+                    suite_name=suite.name,
+                )
+        else:
+            baseline_run = store.get_latest_baseline_run(
+                engine_name=engine_name,
+                hardware_fingerprint=hardware.fingerprint(),
+                model_name=model_path.name,
+                suite_name=suite.name,
+            )
     if not baseline_run:
         raise RuntimeError(
             f"No matching baseline run found for engine='{engine_name}', "
@@ -201,11 +228,12 @@ def run_optimization_loop(
     )
     bandit = CategoryBandit()
 
+    rt_note = f", runtime_args={' '.join(active_runtime_args)}" if active_runtime_args else ""
     log_fn(
         f"[optimize] Starting autonomous loop on '{engine_name}' "
         f"(baseline=#{baseline_run['id']}, strategy={budget.search_strategy}, "
         f"beam_width={budget.beam_width}, max_exp={budget.max_experiments}, "
-        f"max_hours={budget.max_hours}, best_S={summary.best_score_s:.4f})"
+        f"max_hours={budget.max_hours}, best_S={summary.best_score_s:.4f}{rt_note})"
     )
 
     for step in range(1, budget.max_experiments + 1):
@@ -274,6 +302,7 @@ def run_optimization_loop(
                         extra_cmake_flags=extra_cmake_flags,
                         min_speedup=target_threshold,
                         skip_correctness=skip_correctness,
+                        extra_server_args=active_runtime_args or None,
                     )
                 consecutive_failures = 0
                 if eval_result["accepted"]:
@@ -348,7 +377,9 @@ def run_optimization_loop(
             profile_evidence["stalled_scopes_cooldown"] = stalled_scopes
         if all_baselines:
             profile_evidence["all_suite_baselines"] = all_baselines
-        if best_rt:
+        if active_runtime_args:
+            profile_evidence["active_tuned_runtime_args"] = active_runtime_args
+        elif best_rt:
             profile_evidence["active_tuned_runtime_args"] = best_rt["extra_args"]
 
         cooldown_note = f", cooldown={stalled_scopes}" if stalled_scopes else ""
@@ -444,6 +475,7 @@ def run_optimization_loop(
             history=related,
             template_path=paths.prompts_dir / "implementer.md",
             raw_profile_path=raw_profile_path,
+            active_runtime_args=active_runtime_args,
         )
         agent_env = build_agent_env(hardware, ccache_dir=paths.artifacts_dir / engine_name / ".ccache")
         agent_stdout = ""
@@ -539,6 +571,7 @@ def run_optimization_loop(
                         extra_cmake_flags=extra_cmake_flags,
                         min_speedup=effective_threshold,
                         skip_correctness=skip_correctness,
+                        extra_server_args=active_runtime_args or None,
                     )
                 break
             except Exception as exc:

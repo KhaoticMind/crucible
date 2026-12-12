@@ -87,12 +87,13 @@ def evaluate_experiment(
     hardware: HardwareProfile,
     exp_id: str,
     model_path: Path,
-    suite: WorkloadSuite | AgenticSuite,
+    suite: WorkloadSuite | AgenticSuite | OpenAISessionSuite,
     backend: str = "auto",
     baseline_run_id: int | None = None,
     extra_cmake_flags: list[str] | None = None,
     min_speedup: float | str | None = "auto",
     skip_correctness: bool = False,
+    extra_server_args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build, validate, benchmark, and decide accept/reject for an experiment."""
     exp = store.get_experiment(exp_id)
@@ -224,6 +225,7 @@ def evaluate_experiment(
             store=store,
             build_id=build_id,
             run_kind="experiment",
+            extra_server_args=extra_server_args,
         )
     elif isinstance(suite, AgenticSuite):
         bench_summary = run_agentic_suite(

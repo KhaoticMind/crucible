@@ -16,7 +16,8 @@ You are operating inside an **isolated Git worktree** of the target engine (`{en
 ## Available Environment and Tools
 - Compilers and profilers (`nvcc`, `nsys`, `cmake`, `ninja`, `g++`, `rg`) are in your `PATH`.
 - Latest available profiling trace (read-only, if you need to consult it via `nsys stats`): `{raw_profile_path}`
-- **Important:** you do not need to run the full benchmark or `git commit` — the harness will compile with `ccache`, validate deterministic correctness (`llama-cli`), and run the paired benchmark (`llama-bench`) automatically.
+- **Active runtime flags for this round (fixed — both baseline and candidate run with these exact flags):** `{active_runtime_args}`
+- **Important:** you do not need to run the full benchmark or `git commit` — the harness will compile with `ccache`, validate deterministic correctness, and run the paired benchmark automatically using the runtime flags above.
 
 ## Target Hardware (Measured Locally)
 ```json

@@ -413,6 +413,31 @@ def cmd_evaluate_experiment(args: argparse.Namespace, paths: WorkspacePaths) -> 
         return 1
 
     suite = _load_suite(args.config, args.repetitions, args.warmup)
+    exp_row = store.get_experiment(args.exp)
+    effective_baseline = args.baseline_run
+    extra_server_args: list[str] | None = None
+    if exp_row:
+        best_rt = store.get_best_runtime_config(
+            engine_name=exp_row["engine_name"],
+            hardware_fingerprint=hw.fingerprint(),
+            suite_name=suite.name,
+            model_name=model_path.name,
+        )
+        if best_rt and best_rt.get("extra_args"):
+            rt_run_id = best_rt.get("run_id")
+            if effective_baseline is None and rt_run_id:
+                effective_baseline = int(rt_run_id)
+                extra_server_args = list(best_rt["extra_args"])
+                print(
+                    f"Using active tuned runtime args (ref Run #{effective_baseline}): "
+                    f"{' '.join(extra_server_args)}"
+                )
+            elif effective_baseline is not None and rt_run_id and int(effective_baseline) == int(rt_run_id):
+                extra_server_args = list(best_rt["extra_args"])
+                print(
+                    f"Using active tuned runtime args (ref Run #{effective_baseline}): "
+                    f"{' '.join(extra_server_args)}"
+                )
 
     result = evaluate_experiment(
         store=store,
@@ -422,10 +447,11 @@ def cmd_evaluate_experiment(args: argparse.Namespace, paths: WorkspacePaths) -> 
         model_path=model_path,
         suite=suite,
         backend=args.backend,
-        baseline_run_id=args.baseline_run,
+        baseline_run_id=effective_baseline,
         extra_cmake_flags=args.cmake_arg or [],
         min_speedup=args.min_speedup,
         skip_correctness=args.skip_correctness,
+        extra_server_args=extra_server_args,
     )
     print(f"Experiment {result['experiment_id']} -> {result['status'].upper()} (S(E)={result['score_s']:.4f})")
     print(f"  Correctness : {result['correctness']['reason']}")
@@ -596,6 +622,21 @@ def cmd_profile(args: argparse.Namespace, paths: WorkspacePaths) -> int:
             cfg_p = paths.root / cfg_p
         if is_openai_session_config(cfg_p):
             openai_suite = OpenAISessionSuite.from_file(cfg_p)
+            best_rt = store.get_best_runtime_config(
+                engine_name=args.engine,
+                hardware_fingerprint=hw.fingerprint(),
+                suite_name=openai_suite.name,
+                model_name=model_path.name,
+            )
+            if best_rt and best_rt.get("extra_args"):
+                openai_suite.extra_server_args = [
+                    *openai_suite.extra_server_args,
+                    *list(best_rt["extra_args"]),
+                ]
+                print(
+                    f"Applying active tuned runtime args (from autotune Run #{best_rt.get('run_id')}): "
+                    f"{' '.join(best_rt['extra_args'])}"
+                )
 
     if openai_suite is not None:
         print(

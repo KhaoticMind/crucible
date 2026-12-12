@@ -60,6 +60,7 @@ def build_implementer_prompt(
     history: list[dict[str, Any]],
     template_path: Path | None = None,
     raw_profile_path: str | None = None,
+    active_runtime_args: list[str] | None = None,
 ) -> str:
     """Render the implementation prompt with hardware, hypothesis, and FTS5 history."""
     default_tpl = Path(__file__).resolve().parents[3] / "prompts" / "implementer.md"
@@ -117,6 +118,7 @@ def build_implementer_prompt(
         hardware_summary=json.dumps(hw_compact, indent=2),
         history_summary=_format_history(history),
         raw_profile_path=raw_profile_path or "nenhum trace disponível",
+        active_runtime_args=" ".join(active_runtime_args) if active_runtime_args else "(default, no extra flags)",
     )
 
 
