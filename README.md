@@ -1,4 +1,4 @@
-# Inference Optimizer Harness
+# Crucible — Inference Optimizer Harness
 
 Harness autônomo e portável (**zero dependências Python externas**, apenas biblioteca padrão do Python 3.11+) para **descoberta de hardware**, **benchmarks reproduzíveis**, **autotuning agêntico de runtime** e **otimização autônoma de código** em engines de inferência LLM (`llama.cpp`, `ik_llama.cpp`, `strata`, `vllm` e engines customizadas).
 
