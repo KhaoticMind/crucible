@@ -1,7 +1,9 @@
 """High-level experiment lifecycle manager (Phase 2: worktrees, validation, paired eval)."""
 from __future__ import annotations
 
+import os
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +86,39 @@ def propose_experiment(
     exp = store.get_experiment(exp_id)
     assert exp is not None
     return exp
+
+
+def wait_for_system_quiescence(
+    hardware: HardwareProfile,
+    max_wait_s: float = 25.0,
+    poll_interval_s: float = 1.0,
+) -> float:
+    """Wait briefly after a heavy parallel build for CPU load transients to settle.
+
+    Portable: returns immediately (0.0s) if load is already low or if OS lacks getloadavg.
+    """
+    if max_wait_s <= 0 or not hasattr(os, "getloadavg"):
+        return 0.0
+    cores = max(1, int(hardware.cpu.physical_cores or hardware.cpu.logical_cores or 4))
+    # Consider system busy if 1-min load exceeds 50% of physical cores (e.g. right after ninja/nvcc)
+    busy_threshold = max(2.0, cores * 0.5)
+    try:
+        initial_load = os.getloadavg()[0]
+    except OSError:
+        return 0.0
+    if initial_load <= busy_threshold:
+        return 0.0
+
+    t0 = time.monotonic()
+    deadline = t0 + max_wait_s
+    while time.monotonic() < deadline:
+        time.sleep(min(poll_interval_s, max(0.05, deadline - time.monotonic())))
+        try:
+            if os.getloadavg()[0] <= busy_threshold:
+                break
+        except OSError:
+            break
+    return round(time.monotonic() - t0, 2)
 
 
 def evaluate_experiment(
@@ -219,6 +254,9 @@ def evaluate_experiment(
         correctness=correctness.to_dict(),
         status="benchmarking",
     )
+
+    # Let post-compilation CPU/IO transients settle before paired benchmarking
+    wait_for_system_quiescence(hardware)
 
     # Benchmark candidate (OpenAI multi-turn session, agentic llama-server, or classic bench)
     if isinstance(suite, OpenAISessionSuite):

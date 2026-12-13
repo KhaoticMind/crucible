@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from optimizer.agents.runner import _format_history, build_agent_env, run_coding_agent
+from optimizer.evaluation.agentic import _estimate_model_size_gib
 from optimizer.hardware.schema import HardwareProfile
 
 VALID_OPT_CLASSES = {"A_equivalent", "B_approximate", "C_algorithmic"}
@@ -176,6 +177,203 @@ def discover_compiled_sources(
     return sorted(found, key=_rank)[:max_files]
 
 
+_DATA_MOVEMENT_TOKENS = (
+    "cache_fill",
+    "cache_book",
+    "quantize",
+    "dequant",
+    "memcpy",
+    "copy",
+    "cpy",
+    "gather",
+    "scatter",
+    "repack",
+    "transpose",
+    "permute",
+)
+
+
+def _compute_resource_headroom_and_contention(
+    hardware: HardwareProfile,
+    baseline_summary: dict[str, Any],
+    profile_evidence: dict[str, Any] | None = None,
+    model_path: Path | None = None,
+) -> dict[str, Any]:
+    """Synthesize hardware-agnostic idle headroom, contention vs compute, and Roofline gaps.
+
+    Derived purely from measured local hardware specs, runtime telemetry, model footprint,
+    and profiling traces — zero hardcoded GPU/CPU/model assumptions.
+    """
+    primary = hardware.primary_gpu()
+    tel = baseline_summary.get("runtime_telemetry") if isinstance(baseline_summary.get("runtime_telemetry"), dict) else {}
+    ratios = _compute_bandwidth_ratios(hardware)
+
+    idle_and_headroom: dict[str, Any] = {}
+    if tel.get("gpu_util_mean_pct") is not None:
+        gpu_util = float(tel["gpu_util_mean_pct"])
+        idle_and_headroom["gpu_util_mean_pct"] = round(gpu_util, 1)
+        idle_and_headroom["gpu_idle_or_stalled_pct"] = round(max(0.0, 100.0 - gpu_util), 1)
+    if tel.get("gpu_power_mean_w") is not None and primary and primary.power_limit_w:
+        pwr = float(tel["gpu_power_mean_w"])
+        lim = float(primary.power_limit_w)
+        idle_and_headroom["gpu_power_mean_w"] = round(pwr, 1)
+        idle_and_headroom["gpu_power_limit_w"] = round(lim, 1)
+        idle_and_headroom["gpu_power_headroom_w"] = round(max(0.0, lim - pwr), 1)
+    if tel.get("vram_free_min_mib") is not None and tel.get("vram_total_mib"):
+        v_free = float(tel["vram_free_min_mib"])
+        v_tot = float(tel["vram_total_mib"])
+        idle_and_headroom["vram_free_min_mib"] = int(round(v_free))
+        idle_and_headroom["vram_total_mib"] = int(round(v_tot))
+        if v_tot > 0:
+            idle_and_headroom["vram_free_pct"] = round((v_free / v_tot) * 100.0, 1)
+    if tel.get("cpu_load_max_1m") is not None and hardware.cpu.physical_cores:
+        load_1m = float(tel["cpu_load_max_1m"])
+        cores = int(hardware.cpu.physical_cores)
+        est_busy = min(100.0, (load_1m / max(1, cores)) * 100.0)
+        idle_and_headroom["cpu_load_max_1m"] = round(load_1m, 2)
+        idle_and_headroom["cpu_physical_cores"] = cores
+        idle_and_headroom["cpu_estimated_idle_pct"] = round(max(0.0, 100.0 - est_busy), 1)
+
+    model_gib: float | None = None
+    if model_path is not None and model_path.exists():
+        est = _estimate_model_size_gib(model_path)
+        if est > 0:
+            model_gib = round(est, 2)
+            idle_and_headroom["model_footprint_gib"] = model_gib
+            if primary and primary.vram_gib and primary.vram_gib > 0:
+                idle_and_headroom["model_to_vram_ratio"] = round(model_gib / float(primary.vram_gib), 2)
+
+    contention: dict[str, Any] = {}
+    prof = profile_evidence or {}
+    top_kernels = prof.get("top_kernels") if isinstance(prof.get("top_kernels"), list) else []
+    memcpy_ops = prof.get("memcpy_ops") if isinstance(prof.get("memcpy_ops"), list) else []
+    cuda_apis = prof.get("cuda_api_ops") if isinstance(prof.get("cuda_api_ops"), list) else []
+
+    if top_kernels:
+        tot_kern_ms = sum(float(k.get("total_time_ms") or 0.0) for k in top_kernels)
+        micro_ms = 0.0
+        micro_calls = 0
+        move_ms = 0.0
+        move_calls = 0
+        for k in top_kernels:
+            t_ms = float(k.get("total_time_ms") or 0.0)
+            calls = int(k.get("instances") or 0)
+            avg_us = float(k.get("avg_us") or 0.0)
+            name_low = str(k.get("name") or "").lower()
+            if avg_us > 0 and avg_us < 15.0 and calls >= 5000:
+                micro_ms += t_ms
+                micro_calls += calls
+            if any(tok in name_low for tok in _DATA_MOVEMENT_TOKENS):
+                move_ms += t_ms
+                move_calls += calls
+        if tot_kern_ms > 0:
+            contention["top_kernels_sum_ms"] = round(tot_kern_ms, 1)
+            if micro_calls > 0:
+                contention["micro_kernel_overhead_ms"] = round(micro_ms, 1)
+                contention["micro_kernel_share_of_top_pct"] = round((micro_ms / tot_kern_ms) * 100.0, 1)
+                contention["micro_kernel_calls"] = micro_calls
+            if move_ms > 0:
+                contention["data_movement_or_prep_kernel_ms"] = round(move_ms, 1)
+                contention["data_movement_or_prep_share_of_top_pct"] = round((move_ms / tot_kern_ms) * 100.0, 1)
+                contention["data_movement_or_prep_calls"] = move_calls
+
+    if memcpy_ops:
+        xfer_ms = sum(float(m.get("total_time_ms") or 0.0) for m in memcpy_ops)
+        xfer_calls = sum(int(m.get("instances") or 0) for m in memcpy_ops)
+        if xfer_ms > 0:
+            contention["device_memcpy_total_ms"] = round(xfer_ms, 1)
+            contention["device_memcpy_calls"] = xfer_calls
+
+    if cuda_apis:
+        sync_ms = 0.0
+        sync_calls = 0
+        for api in cuda_apis:
+            nm = str(api.get("name") or "").lower()
+            if "sync" in nm:
+                sync_ms += float(api.get("total_time_ms") or 0.0)
+                sync_calls += int(api.get("instances") or 0)
+        if sync_calls > 0:
+            contention["host_device_sync_wait_ms"] = round(sync_ms, 1)
+            contention["host_device_sync_calls"] = sync_calls
+
+    opportunities: list[str] = []
+    gpu_idle = idle_and_headroom.get("gpu_idle_or_stalled_pct")
+    if isinstance(gpu_idle, (int, float)) and gpu_idle >= 15.0:
+        pwr_note = (
+            f" ({idle_and_headroom['gpu_power_headroom_w']} W below TDP)"
+            if "gpu_power_headroom_w" in idle_and_headroom
+            else ""
+        )
+        opportunities.append(
+            f"GPU is stalled/underutilized ~{gpu_idle:.1f}% of the time{pwr_note}: prioritize eliminating "
+            "synchronization barriers, host-side stalls, interconnect misses, or missing stream overlap rather than micro-tuning already-saturated math."
+        )
+
+    cpu_idle = idle_and_headroom.get("cpu_estimated_idle_pct")
+    m_ratio = idle_and_headroom.get("model_to_vram_ratio")
+    ram_vs_pcie = ratios.get("ram_to_pcie_h2d_bw")
+    if (
+        isinstance(cpu_idle, (int, float))
+        and cpu_idle >= 40.0
+        and (
+            (isinstance(m_ratio, (int, float)) and m_ratio > 1.0)
+            or contention.get("device_memcpy_total_ms", 0.0) >= 500.0
+        )
+    ):
+        if isinstance(ram_vs_pcie, (int, float)) and ram_vs_pcie > 1.2:
+            opportunities.append(
+                f"CPU is ~{cpu_idle:.0f}% idle and host RAM bandwidth is {ram_vs_pcie:.2f}x faster than PCIe H2D: "
+                "for cold/rarely-reused weights that miss device cache, computing them directly on idle CPU cores "
+                "in parallel with GPU work can beat streaming them across PCIe."
+            )
+        else:
+            opportunities.append(
+                f"CPU is ~{cpu_idle:.0f}% idle during device/offload execution: consider asynchronous CPU-side "
+                "prefetch scheduling, parallel cold-path compute, or overlapping host prep with GPU execution."
+            )
+
+    v_free = idle_and_headroom.get("vram_free_min_mib")
+    if (
+        isinstance(v_free, int)
+        and v_free >= 512
+        and (
+            (isinstance(m_ratio, (int, float)) and m_ratio > 0.9)
+            or contention.get("device_memcpy_total_ms", 0.0) >= 500.0
+        )
+    ):
+        opportunities.append(
+            f"{v_free} MiB of VRAM remains unused at peak while the workload spills/transfers weights across interconnect: "
+            "expanding resident weight/cache capacity, compacting buffers/KV, or repacking weights can directly cut transfer contention."
+        )
+
+    if (
+        contention.get("micro_kernel_calls", 0) >= 50000
+        or contention.get("micro_kernel_share_of_top_pct", 0.0) >= 8.0
+    ):
+        opportunities.append(
+            f"Micro-kernel launch & intermediate VRAM round-trip overhead is large "
+            f"({contention.get('micro_kernel_calls', 0):,} launches <15 us totaling "
+            f"{contention.get('micro_kernel_overhead_ms', 0.0):.1f} ms): kernel/graph fusion "
+            "(e.g. fusing norm+quantize, gate+up+act, or persistent multi-op kernels) can eliminate redundant memory traffic."
+        )
+
+    if contention.get("data_movement_or_prep_share_of_top_pct", 0.0) >= 15.0:
+        opportunities.append(
+            f"Data-movement/cache/prep kernels represent {contention['data_movement_or_prep_share_of_top_pct']:.1f}% "
+            f"of top GPU kernel time ({contention['data_movement_or_prep_kernel_ms']:.1f} ms): attack the root cause "
+            "(miss rate, placement, prefetching, weight layout/repacking, or redundant re-quantization) rather than minor launch constants."
+        )
+
+    result: dict[str, Any] = {}
+    if idle_and_headroom:
+        result["idle_and_headroom"] = idle_and_headroom
+    if contention:
+        result["contention_vs_compute"] = contention
+    if opportunities:
+        result["structural_opportunities"] = opportunities
+    return result
+
+
 def build_researcher_prompt(
     engine_name: str,
     hardware: HardwareProfile,
@@ -183,6 +381,7 @@ def build_researcher_prompt(
     history: list[dict[str, Any]],
     profile_evidence: dict[str, Any] | None = None,
     template_path: Path | None = None,
+    model_path: Path | None = None,
 ) -> str:
     """Render the researcher prompt for generating a structured JSON hypothesis."""
     default_tpl = Path(__file__).resolve().parents[3] / "prompts" / "researcher.md"
@@ -203,6 +402,14 @@ def build_researcher_prompt(
     phase_shares = _compute_phase_time_shares(baseline_summary)
     if phase_shares and "amdahl_phase_shares" not in enriched_base:
         enriched_base["amdahl_phase_shares"] = phase_shares
+    headroom = _compute_resource_headroom_and_contention(
+        hardware=hardware,
+        baseline_summary=baseline_summary,
+        profile_evidence=profile_evidence,
+        model_path=model_path,
+    )
+    if headroom and "resource_headroom_and_contention" not in enriched_base:
+        enriched_base["resource_headroom_and_contention"] = headroom
     return template.format(
         engine_name=engine_name,
         hardware_summary=json.dumps(_compact_hw(hardware), indent=2),
@@ -310,6 +517,7 @@ def propose_hypothesis_with_agent(
     timeout: float = 600.0,
     reasoning_effort: str | None = None,
     web_search: bool = False,
+    model_path: Path | None = None,
 ) -> ProposedHypothesis:
     """Invoke a coding agent in researcher mode to propose a new structured hypothesis."""
     prompt = build_researcher_prompt(
@@ -319,6 +527,7 @@ def propose_hypothesis_with_agent(
         history=history,
         profile_evidence=profile_evidence,
         template_path=template_path,
+        model_path=model_path,
     )
     res = run_coding_agent(
         agent=agent,

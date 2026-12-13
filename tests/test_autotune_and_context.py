@@ -112,6 +112,84 @@ class TestAutotuneAndContext(unittest.TestCase):
         self.assertEqual(s["gpu_util_mean_pct"], 60.0)
         self.assertEqual(s["gpu_temp_max_c"], 68.0)
 
+    def test_resource_headroom_and_contention_synthesis(self) -> None:
+        from unittest import mock
+
+        from optimizer.agents.researcher import (
+            _compute_resource_headroom_and_contention,
+            build_researcher_prompt,
+        )
+        from optimizer.experiments.manager import wait_for_system_quiescence
+        from optimizer.hardware import discover_hardware
+        from optimizer.hardware.schema import GPUInfo
+
+        hw = discover_hardware(measure=False)
+        hw.cpu.physical_cores = 8
+        hw.cpu.memory_bandwidth_gbps = 27.0
+        hw.gpus = [
+            GPUInfo(
+                index=0,
+                vendor="nvidia",
+                name="Synthetic GPU",
+                backend="cuda",
+                vram_gib=16.0,
+                power_limit_w=180.0,
+                memory_bandwidth_gbps=380.0,
+                compute_capability="12.0",
+                sm_count=36,
+            )
+        ]
+        hw.interconnect.pcie_h2d_gbps = 14.0
+
+        baseline_summary = {
+            "weighted_decode_tps": 83.0,
+            "runtime_telemetry": {
+                "gpu_util_mean_pct": 76.0,
+                "gpu_power_mean_w": 100.0,
+                "vram_used_peak_mib": 14500,
+                "vram_free_min_mib": 1350,
+                "vram_total_mib": 16300,
+                "cpu_load_max_1m": 1.6,
+            },
+        }
+        profile_ev = {
+            "top_kernels": [
+                {"name": "cache_fill", "total_time_ms": 31500.0, "instances": 880000, "avg_us": 35.8},
+                {"name": "quantize_q8_1", "total_time_ms": 11000.0, "instances": 3900000, "avg_us": 2.8},
+                {"name": "mul_mat_vec_q", "total_time_ms": 57500.0, "instances": 2000000, "avg_us": 28.7},
+            ],
+            "memcpy_ops": [
+                {"name": "[CUDA memcpy Host-to-Device]", "total_time_ms": 6200.0, "instances": 280000},
+            ],
+            "cuda_api_ops": [
+                {"name": "cudaStreamSynchronize", "total_time_ms": 88000.0, "instances": 77000},
+            ],
+        }
+        diag = _compute_resource_headroom_and_contention(hw, baseline_summary, profile_ev)
+        idle = diag["idle_and_headroom"]
+        cont = diag["contention_vs_compute"]
+        opps = diag["structural_opportunities"]
+
+        self.assertEqual(idle["gpu_idle_or_stalled_pct"], 24.0)
+        self.assertEqual(idle["gpu_power_headroom_w"], 80.0)
+        self.assertEqual(idle["vram_free_min_mib"], 1350)
+        self.assertEqual(idle["cpu_estimated_idle_pct"], 80.0)
+        self.assertEqual(cont["micro_kernel_calls"], 3900000)
+        self.assertEqual(cont["data_movement_or_prep_share_of_top_pct"], 42.5)
+        self.assertEqual(cont["host_device_sync_calls"], 77000)
+        joined = " ".join(opps)
+        self.assertIn("stalled/underutilized", joined)
+        self.assertIn("faster than PCIe H2D", joined)
+        self.assertIn("unused at peak", joined)
+        self.assertIn("kernel/graph fusion", joined.lower())
+
+        prompt = build_researcher_prompt("llama_cpp", hw, baseline_summary, [], profile_ev)
+        self.assertIn("resource_headroom_and_contention", prompt)
+
+        # Quiescence should return immediately when load is low
+        with mock.patch("os.getloadavg", return_value=(1.0, 1.0, 1.0)):
+            self.assertEqual(wait_for_system_quiescence(hw, max_wait_s=5.0), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,6 +46,7 @@ class OptimizationBudget:
     max_build_retries: int = 1
     agent_timeout_s: float = 1800.0
     reasoning_effort: str | None = "medium"
+    researcher_reasoning_effort: str | None = None
     search_strategy: str = "beam"  # beam | greedy
     beam_width: int = 3
     allow_stepping_stones: bool = False
@@ -428,8 +429,9 @@ def run_optimization_loop(
                     custom_cmd=res_cmd,
                     template_path=paths.prompts_dir / "researcher.md",
                     timeout=min(budget.agent_timeout_s, 600.0),
-                    reasoning_effort=budget.reasoning_effort,
+                    reasoning_effort=budget.researcher_reasoning_effort or budget.reasoning_effort,
                     web_search=budget.web_search,
+                    model_path=model_path,
                 )
         except Exception as exc:
             consecutive_failures += 1

@@ -514,6 +514,7 @@ def cmd_optimize(args: argparse.Namespace, paths: WorkspacePaths) -> int:
         max_build_retries=args.max_build_retries,
         agent_timeout_s=args.timeout,
         reasoning_effort=args.reasoning_effort,
+        researcher_reasoning_effort=args.researcher_reasoning_effort,
         search_strategy=args.strategy,
         beam_width=args.beam_width,
         allow_stepping_stones=args.allow_stepping_stones,
@@ -1076,6 +1077,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="medium",
         choices=["low", "medium", "high"],
         help="Reasoning effort for supported agents like codex (default: medium).",
+    )
+    p_opt.add_argument(
+        "--researcher-reasoning-effort",
+        default=None,
+        choices=["low", "medium", "high"],
+        help="Optional separate reasoning effort for the Researcher (defaults to --reasoning-effort).",
     )
     p_opt.add_argument(
         "--strategy",
