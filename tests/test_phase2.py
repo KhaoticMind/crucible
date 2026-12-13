@@ -84,14 +84,26 @@ class TestPhase2(unittest.TestCase):
                 "// optimized kernel\nint version() { return 2; }\n",
                 encoding="utf-8",
             )
+            # Also create a brand-new untracked source file and an ignored binary artifact
+            (wt1.worktree_path / "repack_helper.cuh").write_text(
+                "#pragma once\ninline int helper() { return 42; }\n",
+                encoding="utf-8",
+            )
+            (wt1.worktree_path / "temp.o").write_bytes(b"\x7fELF\x00\x01")
             diff1 = capture_diff(wt1.worktree_path, wt1.base_commit)
             self.assertIn("return 2;", diff1)
-            self.assertEqual(list_modified_files(wt1.worktree_path, wt1.base_commit), ["kernel.cu"])
+            self.assertIn("repack_helper.cuh", diff1)
+            self.assertIn("return 42;", diff1)
+            self.assertNotIn("temp.o", diff1)
+            mod_files = list_modified_files(wt1.worktree_path, wt1.base_commit)
+            self.assertIn("kernel.cu", mod_files)
+            self.assertIn("repack_helper.cuh", mod_files)
 
-            # Branch child worktree and replay parent patch
+            # Branch child worktree and replay parent patch (including new file!)
             wt2 = create_worktree(repo, worktrees, "exp_0002", base_ref=wt1.base_commit)
             apply_patch(wt2.worktree_path, diff1)
             self.assertIn("return 2;", (wt2.worktree_path / "kernel.cu").read_text(encoding="utf-8"))
+            self.assertIn("return 42;", (wt2.worktree_path / "repack_helper.cuh").read_text(encoding="utf-8"))
 
             remove_worktree(repo, wt1.worktree_path, wt1.branch_name)
             remove_worktree(repo, wt2.worktree_path, wt2.branch_name)

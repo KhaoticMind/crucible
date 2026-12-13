@@ -96,9 +96,46 @@ def apply_patch(worktree_path: Path, patch_diff: str, three_way: bool = True) ->
         raise RuntimeError(f"git apply failed in {worktree_path}: {proc.stderr.strip()}")
 
 
+_IGNORED_DIFF_EXTS = {
+    ".o", ".obj", ".a", ".so", ".dylib", ".dll", ".exe", ".pyc", ".pyo",
+    ".ptx", ".cubin", ".fatbin", ".gguf", ".strata", ".nsys-rep", ".sqlite",
+    ".bin", ".dat", ".tar", ".gz", ".zip",
+}
+_IGNORED_DIFF_DIRS = {"build", ".cache", "__pycache__", ".ccache"}
+
+
+def _is_trackable_new_file(worktree_path: Path, rel_path: str) -> bool:
+    p = worktree_path / rel_path
+    if not p.is_file():
+        return False
+    parts = set(Path(rel_path).parts[:-1])
+    if parts & _IGNORED_DIFF_DIRS:
+        return False
+    if p.suffix.lower() in _IGNORED_DIFF_EXTS:
+        return False
+    try:
+        if p.stat().st_size > 1_048_576:
+            return False
+        head = p.read_bytes()[:4096]
+        if b"\x00" in head:
+            return False
+    except OSError:
+        return False
+    return True
+
+
 def capture_diff(worktree_path: Path, base_commit: str | None = None) -> str:
-    """Capture unified diff of all tracked modifications (staged + unstaged) relative to base_commit."""
+    """Capture unified diff of all tracked modifications and newly created source files."""
     target = base_commit or "HEAD"
+    untracked = _git(worktree_path, ["ls-files", "--others", "--exclude-standard"])
+    if untracked.returncode == 0:
+        new_files = [
+            line.strip()
+            for line in untracked.stdout.splitlines()
+            if line.strip() and _is_trackable_new_file(worktree_path, line.strip())
+        ]
+        if new_files:
+            _git(worktree_path, ["add", "-N", "--", *new_files])
     proc = _git(worktree_path, ["diff", target])
     if proc.returncode != 0:
         raise RuntimeError(f"git diff failed in {worktree_path}: {proc.stderr.strip()}")
