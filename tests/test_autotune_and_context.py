@@ -36,6 +36,20 @@ class TestAutotuneAndContext(unittest.TestCase):
         stalled = detect_stalled_scopes(exps, "hw1", consecutive_rejections=2)
         self.assertEqual(stalled, ["mmvq.cu"])
 
+        # Sliding window expires old stalls & ignores no-code-change aborts
+        exps_sliding = [
+            {"id": "exp_0009", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["a.cu"], "decision_reason": "Rejected: agent produced no code changes in worktree."},
+            {"id": "exp_0008", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["a.cu"], "decision_reason": "Rejected: agent produced no code changes in worktree."},
+            {"id": "exp_0007", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["b.cu"]},
+            {"id": "exp_0006", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["c.cu"]},
+            {"id": "exp_0005", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["d.cu"]},
+            {"id": "exp_0004", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["e.cu"]},
+            {"id": "exp_0003", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["f.cu"]},
+            {"id": "exp_0002", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["old.cu"]},
+            {"id": "exp_0001", "hardware_fingerprint": "hw1", "status": "rejected", "scope": ["old.cu"]},
+        ]
+        self.assertEqual(detect_stalled_scopes(exps_sliding, "hw1", consecutive_rejections=2, window=5), [])
+
         # When newest experiment is accepted, nothing is stalled
         exps_with_win = [
             {"id": "exp_0005", "hardware_fingerprint": "hw1", "status": "accepted", "scope": ["mmvq.cu"]},

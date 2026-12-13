@@ -704,6 +704,7 @@ def managed_openai_server(
     ctx_size: int = 32768,
     extra_server_args: list[str] | None = None,
     cmd_prefix: list[str] | None = None,
+    startup_log_path: Path | None = None,
 ) -> Iterator[tuple[str, str]]:
     """Context manager that starts and cleanly stops a local OpenAI-compatible server."""
     port = _find_free_port()
@@ -732,6 +733,13 @@ def managed_openai_server(
             )
             try:
                 _wait_server_ready(port, proc, timeout_s=150.0, stderr_path=stderr_path)
+                if startup_log_path is not None and stderr_path.exists():
+                    try:
+                        startup_log_path.parent.mkdir(parents=True, exist_ok=True)
+                        err_fh.flush()
+                        shutil.copy2(stderr_path, startup_log_path)
+                    except OSError:
+                        pass
                 yield f"http://127.0.0.1:{port}/v1", model_name
             finally:
                 if proc.poll() is None:
@@ -772,6 +780,7 @@ def run_openai_session_suite(
     merged_extra = [*suite.extra_server_args, *(extra_server_args or [])]
     reps = max(1, int(suite.repetitions))
     rep_results: list[dict[str, Any]] = []
+    startup_log_saved: Path | None = None
     try:
         with TelemetryMonitor(interval_s=0.5) as monitor:
             for rep_idx in range(1, reps + 1):
@@ -786,13 +795,21 @@ def run_openai_session_suite(
                         suite=suite,
                     )
                 else:
+                    rep_startup_log = (
+                        store.db_path.parent / "logs" / f"run_{run_id}_startup.log"
+                        if rep_idx == 1
+                        else None
+                    )
                     with managed_openai_server(
                         artifact=artifact,
                         model_path=model_path,
                         hardware=hardware,
                         ctx_size=suite.ctx_size,
                         extra_server_args=merged_extra,
+                        startup_log_path=rep_startup_log,
                     ) as (base_url, model_name):
+                        if rep_startup_log and rep_startup_log.exists():
+                            startup_log_saved = rep_startup_log
                         sess = execute_openai_session(
                             base_url=base_url,
                             model=model_override or model_name,
@@ -837,6 +854,11 @@ def run_openai_session_suite(
             "total_tool_calls": last_res["total_tool_calls"],
             "final_test_status": last_res["final_test_status"],
             "runtime_telemetry": monitor.summary,
+            **(
+                {"startup_log_path": str(startup_log_saved)}
+                if startup_log_saved is not None
+                else {}
+            ),
             "workloads": [
                 {
                     "workload": suite.name,

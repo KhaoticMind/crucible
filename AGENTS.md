@@ -11,6 +11,19 @@ This repository is the **control plane** for hardware discovery, benchmarking, a
 
 ---
 
+## Two Ways to Optimize an Engine with This Harness
+
+1. **Agent-Driven Lab Mode (Recommended for Deep Architectural Optimization):**
+   - **YOU (the interactive agent, optionally assisted by subagents)** act as Lead Performance Architect & Implementer, using `./optimizer` as your scientific lab toolkit:
+     1. Measure hardware (`./optimizer discover-hardware --measure`), build target, run `./optimizer baseline`, `./optimizer autotune`, and `./optimizer profile`.
+     2. Inspect raw evidence directly: engine startup logs (`workspace/logs/run_*_startup.log`), `nsys` `.sqlite` traces, engine diagnostics, and target source code — forming a real root-cause model of the Roofline gap rather than guessing.
+     3. Create an isolated worktree (`./optimizer propose-experiment ...`), implement bold architectural changes (memory layout, cross-layer prefetching, fusion, algorithmic improvements — never just micro-tweaking already-optimized hot kernels), and validate strictly via `./optimizer evaluate-experiment ...`.
+     4. Export cumulative winning diffs with `./optimizer export-best`.
+2. **Unattended Batch Autopilot (`./optimizer optimize --agent ...`):**
+   - Use for hands-off overnight sweeps when you want an automated Researcher/Implementer loop to explore hypotheses within a time/experiment budget.
+
+---
+
 ## Inviolable Rules for All Agents
 
 1. **Control Plane vs. Execution Plane separation:**

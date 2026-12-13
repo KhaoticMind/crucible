@@ -270,20 +270,42 @@ def detect_stalled_scopes(
     experiments: list[dict[str, Any]],
     hardware_fingerprint: str,
     consecutive_rejections: int = 2,
+    window: int = 5,
+    max_stalled: int = 2,
 ) -> list[str]:
-    """Identify scopes with >= N consecutive rejected/failed attempts (resets on any accept)."""
+    """Identify scopes that stalled within a sliding window of recent evaluated failures.
+
+    Resets on any accepted experiment, ignores no-code-change aborts, expires automatically
+    as newer experiments explore other scopes, and caps the cooldown set so the engine's
+    core files are never permanently locked out simultaneously.
+    """
     hw_exps = [e for e in experiments if e.get("hardware_fingerprint") == hardware_fingerprint]
     # Assume experiments are newest-first (as returned by list_experiments)
     stalled_counts: dict[str, int] = {}
+    first_seen_rank: dict[str, int] = {}
+    inspected = 0
     for exp in hw_exps:
         if exp.get("status") == "accepted":
             # Stop streak inspection at the last accepted win so winning areas are never cooled down
             break
         if exp.get("status") not in {"rejected", "failed"}:
             continue
+        reason = str(exp.get("decision_reason") or "").lower()
+        if "produced no code changes" in reason:
+            continue
         scopes = [str(s).strip() for s in (exp.get("scope") or []) if str(s).strip()]
         if not scopes:
             continue
+        inspected += 1
         for s in scopes:
             stalled_counts[s] = stalled_counts.get(s, 0) + 1
-    return sorted(s for s, cnt in stalled_counts.items() if cnt >= consecutive_rejections)
+            if s not in first_seen_rank:
+                first_seen_rank[s] = inspected
+        if window > 0 and inspected >= window:
+            break
+    candidates = [s for s, cnt in stalled_counts.items() if cnt >= consecutive_rejections]
+    # Prioritize most recently stalled scopes and cap list size
+    candidates.sort(key=lambda s: (first_seen_rank.get(s, 999), s))
+    if max_stalled > 0:
+        candidates = candidates[:max_stalled]
+    return sorted(candidates)
