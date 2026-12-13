@@ -1,5 +1,6 @@
 """Experiment lifecycle management."""
 from optimizer.experiments.manager import (
+    CorrectnessFailureError,
     cleanup_experiment_worktree,
     combine_experiments,
     evaluate_experiment,
@@ -8,6 +9,7 @@ from optimizer.experiments.manager import (
 )
 
 __all__ = [
+    "CorrectnessFailureError",
     "cleanup_experiment_worktree",
     "combine_experiments",
     "evaluate_experiment",

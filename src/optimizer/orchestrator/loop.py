@@ -1,6 +1,7 @@
 """Autonomous hypothesis -> implement -> build -> validate -> benchmark loop (Phase 3)."""
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -20,6 +21,7 @@ from optimizer.agents.researcher import discover_compiled_sources
 from optimizer.config import WorkloadSuite, WorkspacePaths
 from optimizer.evaluation import AgenticSuite
 from optimizer.experiments import (
+    CorrectnessFailureError,
     cleanup_experiment_worktree,
     combine_experiments,
     evaluate_experiment,
@@ -43,7 +45,7 @@ class OptimizationBudget:
     max_hours: float = 2.0
     max_consecutive_failures: int = 3
     min_speedup: float | str = "auto"
-    max_build_retries: int = 1
+    max_build_retries: int = 3
     agent_timeout_s: float = 1800.0
     reasoning_effort: str | None = "medium"
     researcher_reasoning_effort: str | None = None
@@ -54,6 +56,7 @@ class OptimizationBudget:
     retune_on_accept: int = 0
     web_search: bool = False
     keep_rejected_worktrees: bool = False
+    agent_gpu_access: bool = False
 
 
 @dataclass
@@ -101,14 +104,43 @@ def select_best_parent(
     return max(matching, key=lambda e: float(e["score_s"]))
 
 
+def _snapshot_control_plane(root: Path) -> dict[str, str]:
+    """Hash harness control-plane files (src/, configs/, prompts/) for integrity verification."""
+    snap: dict[str, str] = {}
+    for sub in ("src", "configs", "prompts"):
+        base = root / sub
+        if not base.exists():
+            continue
+        for p in sorted(base.rglob("*")):
+            if p.is_file() and "__pycache__" not in p.parts:
+                try:
+                    snap[str(p.relative_to(root))] = hashlib.sha256(p.read_bytes()).hexdigest()
+                except OSError:
+                    pass
+    return snap
+
+
+def _verify_control_plane_integrity(root: Path, before: dict[str, str]) -> None:
+    """Abort if an unsandboxed agent modified any control-plane file."""
+    after = _snapshot_control_plane(root)
+    if after != before:
+        changed = sorted((set(before) ^ set(after)) | {k for k in before if k in after and before[k] != after[k]})
+        raise RuntimeError(
+            f"Control-plane integrity violation! Agent modified harness files: {', '.join(changed[:10])}"
+        )
+
+
 def _is_repairable_error(exc: Exception) -> bool:
-    """Return True for compilation failures or runtime crashes that the agent can self-repair."""
+    """Return True for compilation, correctness, or runtime errors the agent can self-repair."""
+    if isinstance(exc, CorrectnessFailureError):
+        return True
     msg = str(exc).lower()
     markers = (
         "cmake build failed",
         "cmake configure failed",
         "cargo build failed",
         "build failed",
+        "correctness validation failed",
         "llama-bench failed",
         "llama-cli failed",
         "llama-server exited prematurely",
@@ -483,6 +515,7 @@ def run_optimization_loop(
         agent_stdout = ""
 
         try:
+            cp_before = _snapshot_control_plane(paths.root) if budget.agent_gpu_access else None
             if implementer_fn is not None:
                 rc = implementer_fn(experiment=exp, worktree_path=wt_path, prompt=impl_prompt)
             else:
@@ -497,9 +530,12 @@ def run_optimization_loop(
                     dry_run=False,
                     reasoning_effort=budget.reasoning_effort,
                     env=agent_env,
+                    agent_gpu_access=budget.agent_gpu_access,
                 )
                 rc = res.returncode
                 agent_stdout = res.stdout.strip()
+            if cp_before is not None:
+                _verify_control_plane_integrity(paths.root, cp_before)
         except Exception as exc:
             store.update_experiment(exp_id, status="failed", decision_reason=f"Agent error: {exc}")
             consecutive_failures += 1
@@ -545,6 +581,7 @@ def run_optimization_loop(
             budget.min_speedup, parent_score if parent_id else 1.0
         )
         for attempt in range(budget.max_build_retries + 1):
+            has_retries_left = attempt < budget.max_build_retries
             try:
                 if evaluator_fn is not None:
                     eval_result = evaluator_fn(
@@ -574,18 +611,21 @@ def run_optimization_loop(
                         min_speedup=effective_threshold,
                         skip_correctness=skip_correctness,
                         extra_server_args=active_runtime_args or None,
+                        raise_on_correctness_failure=has_retries_left,
                     )
                 break
             except Exception as exc:
-                if _is_repairable_error(exc) and attempt < budget.max_build_retries:
+                if _is_repairable_error(exc) and has_retries_left:
+                    err_kind = "correctness" if isinstance(exc, CorrectnessFailureError) else "build/runtime"
                     log_fn(
-                        f"[optimize] {exp_id} build/runtime failed (attempt {attempt + 1}), requesting self-repair..."
+                        f"[optimize] {exp_id} {err_kind} failed (attempt {attempt + 1}/{budget.max_build_retries}), requesting self-repair..."
                     )
                     repair_prompt = build_repair_prompt(
                         experiment=exp,
                         build_error=str(exc),
                         template_path=paths.prompts_dir / "repair.md",
                     )
+                    cp_before = _snapshot_control_plane(paths.root) if budget.agent_gpu_access else None
                     if implementer_fn is not None:
                         implementer_fn(experiment=exp, worktree_path=wt_path, prompt=repair_prompt)
                     else:
@@ -600,7 +640,10 @@ def run_optimization_loop(
                             dry_run=False,
                             reasoning_effort=budget.reasoning_effort,
                             env=agent_env,
+                            agent_gpu_access=budget.agent_gpu_access,
                         )
+                    if cp_before is not None:
+                        _verify_control_plane_integrity(paths.root, cp_before)
                     continue
                 store.update_experiment(exp_id, status="failed", decision_reason=f"Evaluation failed: {exc}")
                 consecutive_failures += 1

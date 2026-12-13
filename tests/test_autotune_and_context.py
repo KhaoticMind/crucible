@@ -190,6 +190,59 @@ class TestAutotuneAndContext(unittest.TestCase):
         with mock.patch("os.getloadavg", return_value=(1.0, 1.0, 1.0)):
             self.assertEqual(wait_for_system_quiescence(hw, max_wait_s=5.0), 0.0)
 
+    def test_codex_env_inheritance_gpu_access_and_correctness_repair(self) -> None:
+        from optimizer.agents.runner import build_agent_command
+        from optimizer.experiments.manager import CorrectnessFailureError
+        from optimizer.orchestrator.loop import (
+            _is_repairable_error,
+            _snapshot_control_plane,
+            _verify_control_plane_integrity,
+        )
+        from optimizer.validation.correctness import CorrectnessResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pfile = root / "p.md"
+            pfile.write_text("hi", encoding="utf-8")
+
+            cmd_safe = build_agent_command("codex", root, "hi", pfile, read_only=False, agent_gpu_access=False)
+            self.assertIn("shell_environment_policy.inherit=all", cmd_safe)
+            self.assertIn("workspace-write", cmd_safe)
+            self.assertNotIn("danger-full-access", cmd_safe)
+
+            cmd_gpu = build_agent_command("codex", root, "hi", pfile, read_only=False, agent_gpu_access=True)
+            self.assertIn("shell_environment_policy.inherit=all", cmd_gpu)
+            self.assertIn("danger-full-access", cmd_gpu)
+
+            # Read-only researcher must stay read-only even if agent_gpu_access=True
+            cmd_ro = build_agent_command("codex", root, "hi", pfile, read_only=True, agent_gpu_access=True)
+            self.assertIn("read-only", cmd_ro)
+
+            # CorrectnessFailureError is repairable and carries output diff details
+            cres = CorrectnessResult(
+                passed=False,
+                optimization_class="A_equivalent",
+                prompts_tested=1,
+                exact_matches=0,
+                similarity_mean=0.4,
+                reason="Mismatch",
+                details=[{"prompt": "p1", "baseline_output": "hello", "candidate_output": "world", "exact_match": False, "similarity": 0.4}],
+            )
+            err = CorrectnessFailureError(cres)
+            self.assertTrue(_is_repairable_error(err))
+            self.assertIn("Expected : hello", str(err))
+            self.assertIn("Got      : world", str(err))
+
+            # Control-plane integrity guard detects unauthorized edits
+            (root / "src").mkdir()
+            f = root / "src" / "x.py"
+            f.write_text("v1", encoding="utf-8")
+            snap = _snapshot_control_plane(root)
+            _verify_control_plane_integrity(root, snap)
+            f.write_text("v2", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                _verify_control_plane_integrity(root, snap)
+
 
 if __name__ == "__main__":
     unittest.main()

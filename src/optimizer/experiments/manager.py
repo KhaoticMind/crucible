@@ -121,6 +121,24 @@ def wait_for_system_quiescence(
     return round(time.monotonic() - t0, 2)
 
 
+class CorrectnessFailureError(RuntimeError):
+    """Raised when deterministic GPU/CPU correctness validation fails and repair is requested."""
+
+    def __init__(self, correctness: CorrectnessResult) -> None:
+        self.correctness = correctness
+        details_lines: list[str] = []
+        for d in (correctness.details or [])[:3]:
+            if not d.get("exact_match", True):
+                details_lines.append(
+                    f"Prompt: {d.get('prompt', '')}\n"
+                    f"  Expected : {str(d.get('baseline_output', ''))[:240]}\n"
+                    f"  Got      : {str(d.get('candidate_output', ''))[:240]}\n"
+                    f"  Similarity: {d.get('similarity', 0.0)}"
+                )
+        extra = ("\n" + "\n".join(details_lines)) if details_lines else ""
+        super().__init__(f"Correctness validation failed: {correctness.reason}{extra}")
+
+
 def evaluate_experiment(
     store: ExperimentStore,
     paths: WorkspacePaths,
@@ -134,6 +152,7 @@ def evaluate_experiment(
     min_speedup: float | str | None = "auto",
     skip_correctness: bool = False,
     extra_server_args: list[str] | None = None,
+    raise_on_correctness_failure: bool = False,
 ) -> dict[str, Any]:
     """Build, validate, benchmark, and decide accept/reject for an experiment."""
     exp = store.get_experiment(exp_id)
@@ -252,8 +271,10 @@ def evaluate_experiment(
         exp_id,
         correctness_passed=correctness.passed,
         correctness=correctness.to_dict(),
-        status="benchmarking",
+        status="validating" if (not correctness.passed and raise_on_correctness_failure) else "benchmarking",
     )
+    if not correctness.passed and raise_on_correctness_failure:
+        raise CorrectnessFailureError(correctness)
 
     # Let post-compilation CPU/IO transients settle before paired benchmarking
     wait_for_system_quiescence(hardware)

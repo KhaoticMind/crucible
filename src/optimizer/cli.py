@@ -522,6 +522,7 @@ def cmd_optimize(args: argparse.Namespace, paths: WorkspacePaths) -> int:
         retune_on_accept=args.retune_on_accept,
         web_search=args.web_search,
         keep_rejected_worktrees=args.keep_rejected,
+        agent_gpu_access=args.agent_gpu_access,
     )
     summary = run_optimization_loop(
         store=store,
@@ -1064,7 +1065,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--max-experiments", type=int, default=10, help="Max experiments to run (default: 10).")
     p_opt.add_argument("--max-hours", type=float, default=2.0, help="Max wall-clock hours (default: 2.0).")
     p_opt.add_argument("--max-failures", type=int, default=3, help="Stop after N consecutive failures (default: 3).")
-    p_opt.add_argument("--max-build-retries", type=int, default=1, help="Build self-repair retries (default: 1).")
+    p_opt.add_argument("--max-build-retries", type=int, default=3, help="Build/correctness self-repair retries (default: 3).")
     p_opt.add_argument(
         "--min-speedup",
         type=_parse_min_speedup,
@@ -1113,6 +1114,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_opt.add_argument("--cmake-arg", action="append", default=[], help="Extra CMake flag (repeatable).")
     p_opt.add_argument("--skip-correctness", action="store_true", help="Skip llama-cli equivalence check.")
     p_opt.add_argument("--keep-rejected", action="store_true", help="Keep rejected/failed worktrees on disk.")
+    p_opt.add_argument(
+        "--agent-gpu-access",
+        action="store_true",
+        help="Grant Implementer direct GPU/device access (e.g. codex danger-full-access) with control-plane integrity checks.",
+    )
 
     p_exp = sub.add_parser("export-best", help="Export cumulative patch of the best accepted experiment.")
     p_exp.add_argument("--engine", required=True, help="Registered engine name.")
