@@ -357,6 +357,159 @@ def cmd_propose_experiment(args: argparse.Namespace, paths: WorkspacePaths) -> i
     return 0
 
 
+def cmd_add_idea(args: argparse.Namespace, paths: WorkspacePaths) -> int:
+    paths.ensure_dirs()
+    store = ExperimentStore(paths.db_path)
+    if not store.get_engine(args.engine):
+        print(f"Error: engine '{args.engine}' is not registered.", file=sys.stderr)
+        return 1
+    hw = _load_or_discover_hardware(paths, store)
+    model_name = Path(args.model).name if args.model else ""
+    idea = store.add_backlog_idea(
+        engine_name=args.engine,
+        hardware_fingerprint=hw.fingerprint(),
+        title=args.title,
+        hypothesis=args.hypothesis,
+        proposed_change=args.change,
+        model_name=model_name,
+        optimization_class=args.opt_class,
+        scope=args.scope or [],
+        priority=args.priority,
+        expected_gain=args.expected_gain or "",
+        evidence=args.evidence or "",
+        notes=args.notes or "",
+    )
+    print(f"Saved backlog idea #{idea['id']} [P{idea['priority']}] ({idea['status']})")
+    print(f"  Title   : {idea['title']}")
+    print(f"  Engine  : {idea['engine_name']} | HW: {idea['hardware_fingerprint'][:12]}" + (f" | Model: {idea['model_name']}" if idea["model_name"] else ""))
+    if idea["scope"]:
+        print(f"  Scope   : {', '.join(idea['scope'])}")
+    if idea["expected_gain"]:
+        print(f"  Gain    : {idea['expected_gain']}")
+    print(f"  Promote : ./optimizer promote-idea --id {idea['id']} [--parent <exp_id> | --from-best]")
+    return 0
+
+
+def cmd_list_ideas(args: argparse.Namespace, paths: WorkspacePaths) -> int:
+    paths.ensure_dirs()
+    store = ExperimentStore(paths.db_path)
+    hw_fp = None
+    if not args.any_hardware:
+        hw = _load_or_discover_hardware(paths, store)
+        hw_fp = hw.fingerprint()
+    model_name = Path(args.model).name if args.model else None
+    ideas = store.list_backlog_ideas(
+        engine_name=args.engine,
+        hardware_fingerprint=hw_fp,
+        model_name=model_name,
+        status=args.status,
+        limit=args.limit,
+    )
+    if args.json:
+        print(json.dumps(ideas, indent=2))
+        return 0
+    if not ideas:
+        print("No backlog ideas found matching the filter.")
+        return 0
+    for idea in ideas:
+        promo = f" -> {idea['promoted_experiment_id']}" if idea.get("promoted_experiment_id") else ""
+        gain = f" | est={idea['expected_gain']}" if idea.get("expected_gain") else ""
+        model_tag = f" | model={idea['model_name']}" if idea.get("model_name") else ""
+        print(f"#{idea['id']:<3d} [P{idea['priority']:<2d}] {idea['status']:<9s}{promo} | {idea['engine_name']}{model_tag}{gain}")
+        print(f"     Title     : {idea['title']}")
+        print(f"     Hypothesis: {idea['hypothesis']}")
+        print(f"     Change    : {idea['proposed_change']}")
+        if idea["scope"]:
+            print(f"     Scope     : {', '.join(idea['scope'])}")
+        if idea.get("evidence"):
+            print(f"     Evidence  : {idea['evidence']}")
+        if idea.get("notes"):
+            print(f"     Notes     : {idea['notes']}")
+    return 0
+
+
+def cmd_update_idea(args: argparse.Namespace, paths: WorkspacePaths) -> int:
+    paths.ensure_dirs()
+    store = ExperimentStore(paths.db_path)
+    existing = store.get_backlog_idea(args.id)
+    if not existing:
+        print(f"Error: backlog idea #{args.id} not found.", file=sys.stderr)
+        return 1
+    notes = args.notes
+    if args.append_note:
+        prev = existing.get("notes") or ""
+        notes = f"{prev}\n{args.append_note}".strip() if prev else args.append_note
+    updated = store.update_backlog_idea(
+        args.id,
+        status=args.status,
+        priority=args.priority,
+        title=args.title,
+        hypothesis=args.hypothesis,
+        proposed_change=args.change,
+        scope=args.scope,
+        expected_gain=args.expected_gain,
+        evidence=args.evidence,
+        notes=notes,
+    )
+    assert updated is not None
+    print(f"Updated backlog idea #{updated['id']} [P{updated['priority']}] ({updated['status']}): {updated['title']}")
+    return 0
+
+
+def cmd_promote_idea(args: argparse.Namespace, paths: WorkspacePaths) -> int:
+    paths.ensure_dirs()
+    store = ExperimentStore(paths.db_path)
+    idea = store.get_backlog_idea(args.id)
+    if not idea:
+        print(f"Error: backlog idea #{args.id} not found.", file=sys.stderr)
+        return 1
+    if idea["status"] == "promoted" and idea.get("promoted_experiment_id") and not args.force:
+        print(
+            f"Error: backlog idea #{args.id} was already promoted to {idea['promoted_experiment_id']} "
+            f"(use --force to promote again).",
+            file=sys.stderr,
+        )
+        return 1
+    hw = _load_or_discover_hardware(paths, store)
+    parent_id = args.parent
+    if args.from_best and not parent_id:
+        accepted = store.list_experiments(
+            limit=100,
+            engine_name=idea["engine_name"],
+            status="accepted",
+            model_name=idea["model_name"] or None,
+        )
+        accepted_hw = [
+            e for e in accepted
+            if e.get("hardware_fingerprint") == hw.fingerprint() and e.get("score_s") is not None
+        ]
+        if accepted_hw:
+            accepted_hw.sort(key=lambda e: (float(e["score_s"]), e["created_at"]), reverse=True)
+            parent_id = accepted_hw[0]["id"]
+    exp = propose_experiment(
+        store=store,
+        paths=paths,
+        hardware=hw,
+        engine_name=idea["engine_name"],
+        hypothesis=idea["hypothesis"],
+        proposed_change=idea["proposed_change"],
+        optimization_class=idea["optimization_class"],
+        scope=idea["scope"],
+        parent_experiment_id=parent_id,
+    )
+    store.update_backlog_idea(
+        idea["id"],
+        status="promoted",
+        promoted_experiment_id=exp["id"],
+    )
+    print(f"Promoted backlog idea #{idea['id']} -> {exp['id']} (class={exp['optimization_class']})")
+    if parent_id:
+        print(f"  Parent   : {parent_id}")
+    print(f"  Worktree : {exp['worktree_path']}")
+    print(f"  Branch   : {exp['branch_name']} (base {exp['base_commit'][:10]})")
+    return 0
+
+
 def cmd_run_agent(args: argparse.Namespace, paths: WorkspacePaths) -> int:
     paths.ensure_dirs()
     store = ExperimentStore(paths.db_path)
@@ -1210,6 +1363,62 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--suite", default=None, help="Optional workload suite name filter.")
     p_cmp.add_argument("--any-hardware", action="store_true", help="Compare across all hardware fingerprints.")
 
+    # Hypothesis backlog commands (Agent-Driven Lab Mode)
+    p_add_idea = sub.add_parser("add-idea", help="Register a prioritized optimization hypothesis in the SQLite backlog (without creating a worktree yet).")
+    p_add_idea.add_argument("--engine", required=True, help="Registered engine name.")
+    p_add_idea.add_argument("--title", required=True, help="Short descriptive title of the optimization idea.")
+    p_add_idea.add_argument("--hypothesis", required=True, help="Explicit, testable optimization hypothesis.")
+    p_add_idea.add_argument("--change", required=True, help="Proposed architectural or code modification.")
+    p_add_idea.add_argument("--model", default=None, help="Optional GGUF model path or filename.")
+    p_add_idea.add_argument(
+        "--class",
+        dest="opt_class",
+        default="A_equivalent",
+        choices=["A_equivalent", "B_approximate", "C_algorithmic"],
+        help="Optimization correctness class (default: A_equivalent).",
+    )
+    p_add_idea.add_argument("--scope", action="append", default=[], help="Target subsystem/file (repeatable).")
+    p_add_idea.add_argument("--priority", type=int, default=50, help="Priority rank (lower = higher priority, default: 50).")
+    p_add_idea.add_argument("--expected-gain", default="", help="Estimated speedup or Roofline gain (e.g. '+3% to +5% decode').")
+    p_add_idea.add_argument("--evidence", default="", help="Measured profiling/Roofline evidence supporting this idea.")
+    p_add_idea.add_argument("--notes", default="", help="Optional notes, caveats, or lessons learned.")
+
+    p_list_ideas = sub.add_parser("list-ideas", help="List optimization hypotheses in the SQLite backlog.")
+    p_list_ideas.add_argument("--engine", default=None, help="Filter by registered engine name.")
+    p_list_ideas.add_argument("--model", default=None, help="Filter by model path or filename.")
+    p_list_ideas.add_argument(
+        "--status",
+        default="open",
+        choices=["open", "promoted", "dismissed", "all"],
+        help="Filter by idea status (default: open).",
+    )
+    p_list_ideas.add_argument("--any-hardware", action="store_true", help="Include ideas from all hardware fingerprints.")
+    p_list_ideas.add_argument("--limit", type=int, default=50, help="Maximum ideas to display (default: 50).")
+    p_list_ideas.add_argument("--json", action="store_true", help="Output raw JSON.")
+
+    p_upd_idea = sub.add_parser("update-idea", help="Update status, priority, or notes on a backlog idea.")
+    p_upd_idea.add_argument("--id", type=int, required=True, help="Backlog idea ID.")
+    p_upd_idea.add_argument("--status", default=None, choices=["open", "promoted", "dismissed"])
+    p_upd_idea.add_argument("--priority", type=int, default=None, help="Updated priority rank (lower = higher).")
+    p_upd_idea.add_argument("--title", default=None)
+    p_upd_idea.add_argument("--hypothesis", default=None)
+    p_upd_idea.add_argument("--change", default=None)
+    p_upd_idea.add_argument("--scope", action="append", default=None, help="Replace target scopes (repeatable).")
+    p_upd_idea.add_argument("--expected-gain", default=None)
+    p_upd_idea.add_argument("--evidence", default=None)
+    p_upd_idea.add_argument("--notes", default=None, help="Replace notes text.")
+    p_upd_idea.add_argument("--append-note", default=None, help="Append a line to existing notes.")
+
+    p_prom_idea = sub.add_parser("promote-idea", help="Promote a backlog idea into an isolated experiment worktree.")
+    p_prom_idea.add_argument("--id", type=int, required=True, help="Backlog idea ID.")
+    p_prom_idea.add_argument("--parent", default=None, help="Optional parent experiment ID to branch from.")
+    p_prom_idea.add_argument(
+        "--from-best",
+        action="store_true",
+        help="Automatically branch from the highest-scoring accepted experiment for this engine and hardware.",
+    )
+    p_prom_idea.add_argument("--force", action="store_true", help="Allow promoting an already-promoted idea again.")
+
     return parser
 
 
@@ -1225,6 +1434,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "baseline": cmd_baseline,
         "leaderboard": cmd_leaderboard,
         "propose-experiment": cmd_propose_experiment,
+        "add-idea": cmd_add_idea,
+        "list-ideas": cmd_list_ideas,
+        "update-idea": cmd_update_idea,
+        "promote-idea": cmd_promote_idea,
         "run-agent": cmd_run_agent,
         "evaluate-experiment": cmd_evaluate_experiment,
         "history": cmd_history,

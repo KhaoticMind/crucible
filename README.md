@@ -229,6 +229,10 @@ Side-by-side comparison between engines registered on the same hardware:
 | `optimize` | Autonomous code-optimization loop (`linear` or `beam`) |
 | `validate-quality` | Validates cognitive quality and absence of degeneration |
 | `propose-experiment` | Registers a hypothesis and creates an isolated Git worktree |
+| `add-idea` | Saves a prioritized optimization hypothesis to the SQLite backlog (without creating a worktree) |
+| `list-ideas` | Lists saved optimization hypotheses ordered by status and priority |
+| `update-idea` | Updates status, priority, evidence, or notes on a backlog idea |
+| `promote-idea` | Promotes a backlog idea to an isolated experiment worktree (`--parent` or `--from-best`) |
 | `run-agent` | Runs a coding agent inside an experiment's worktree |
 | `evaluate-experiment` | Compiles, validates, and compares an experiment against the baseline |
 | `combine-experiments` | Combines patches from two independent experiments (crossover) |

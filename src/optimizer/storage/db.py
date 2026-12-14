@@ -143,6 +143,28 @@ CREATE TABLE IF NOT EXISTS runtime_configs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_rtcfg_engine_hw ON runtime_configs(engine_name, hardware_fingerprint, suite_name);
+
+CREATE TABLE IF NOT EXISTS backlog_ideas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    engine_name TEXT NOT NULL REFERENCES engines(name),
+    hardware_fingerprint TEXT NOT NULL,
+    model_name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    hypothesis TEXT NOT NULL,
+    proposed_change TEXT NOT NULL,
+    optimization_class TEXT NOT NULL DEFAULT 'A_equivalent',
+    scope_json TEXT NOT NULL DEFAULT '[]',
+    priority INTEGER NOT NULL DEFAULT 50,
+    expected_gain TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open',
+    promoted_experiment_id TEXT REFERENCES experiments(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_backlog_engine_hw ON backlog_ideas(engine_name, hardware_fingerprint, status, priority);
 """
 
 FTS5_SQL = """
@@ -940,3 +962,161 @@ class ExperimentStore:
             if item["quality_passed"] is not None:
                 item["quality_passed"] = bool(item["quality_passed"])
             return item
+
+    # --- Backlog Ideas ---
+
+    @staticmethod
+    def _row_to_backlog_idea(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["scope"] = json.loads(item.pop("scope_json"))
+        return item
+
+    def add_backlog_idea(
+        self,
+        engine_name: str,
+        hardware_fingerprint: str,
+        title: str,
+        hypothesis: str,
+        proposed_change: str,
+        *,
+        model_name: str = "",
+        optimization_class: str = "A_equivalent",
+        scope: list[str] | None = None,
+        priority: int = 50,
+        expected_gain: str = "",
+        evidence: str = "",
+        notes: str = "",
+        status: str = "open",
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO backlog_ideas (
+                    engine_name, hardware_fingerprint, model_name, title,
+                    hypothesis, proposed_change, optimization_class, scope_json,
+                    priority, expected_gain, evidence, notes, status,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    engine_name,
+                    hardware_fingerprint,
+                    model_name,
+                    title,
+                    hypothesis,
+                    proposed_change,
+                    optimization_class,
+                    json.dumps(scope or []),
+                    int(priority),
+                    expected_gain,
+                    evidence,
+                    notes,
+                    status,
+                    now,
+                    now,
+                ),
+            )
+            idea_id = int(cur.lastrowid)
+        idea = self.get_backlog_idea(idea_id)
+        assert idea is not None
+        return idea
+
+    def get_backlog_idea(self, idea_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM backlog_ideas WHERE id = ?",
+                (int(idea_id),),
+            ).fetchone()
+            return self._row_to_backlog_idea(row) if row else None
+
+    def list_backlog_ideas(
+        self,
+        *,
+        engine_name: str | None = None,
+        hardware_fingerprint: str | None = None,
+        model_name: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if engine_name:
+            clauses.append("engine_name = ?")
+            params.append(engine_name)
+        if hardware_fingerprint:
+            clauses.append("hardware_fingerprint = ?")
+            params.append(hardware_fingerprint)
+        if model_name:
+            clauses.append("model_name = ?")
+            params.append(model_name)
+        if status and status != "all":
+            clauses.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM backlog_ideas
+                {where}
+                ORDER BY
+                    CASE status
+                        WHEN 'open' THEN 0
+                        WHEN 'promoted' THEN 1
+                        ELSE 2
+                    END,
+                    priority ASC,
+                    id ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [self._row_to_backlog_idea(r) for r in rows]
+
+    def update_backlog_idea(
+        self,
+        idea_id: int,
+        *,
+        status: str | None = None,
+        priority: int | None = None,
+        title: str | None = None,
+        hypothesis: str | None = None,
+        proposed_change: str | None = None,
+        scope: list[str] | None = None,
+        expected_gain: str | None = None,
+        evidence: str | None = None,
+        notes: str | None = None,
+        promoted_experiment_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        updates: list[str] = []
+        params: list[Any] = []
+        field_map: list[tuple[str, Any]] = [
+            ("status", status),
+            ("priority", None if priority is None else int(priority)),
+            ("title", title),
+            ("hypothesis", hypothesis),
+            ("proposed_change", proposed_change),
+            ("scope_json", None if scope is None else json.dumps(scope)),
+            ("expected_gain", expected_gain),
+            ("evidence", evidence),
+            ("notes", notes),
+            ("promoted_experiment_id", promoted_experiment_id),
+        ]
+        for col, val in field_map:
+            if val is not None:
+                updates.append(f"{col} = ?")
+                params.append(val)
+        if not updates:
+            return self.get_backlog_idea(idea_id)
+        updates.append("updated_at = ?")
+        params.append(datetime.now(timezone.utc).isoformat())
+        params.append(int(idea_id))
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE backlog_ideas SET {', '.join(updates)} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_backlog_idea(idea_id)
